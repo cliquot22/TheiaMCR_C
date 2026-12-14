@@ -1,0 +1,14 @@
+# Dependabot version updates for the GitHub Actions used in .github/workflows (CRA-RA-003 SW-09).
+# The actions are pinned to commit SHAs; Dependabot opens a pull request to move each pin (and its version
+# comment) to a new release.  Review the pull request, let the checks run, and merge it on GitHub.
+# The bundled C++ libraries (spdlog / fmt in include/, pybind11 in CMakeLists.txt) are not covered: Dependabot
+# has no C++ package ecosystem.  Check them by hand at each release.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      github-actions:
+        patterns: ["*"]
