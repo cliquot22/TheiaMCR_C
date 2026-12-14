@@ -155,7 +155,7 @@ Customers download the library from the GitHub releases page; there is no packag
    | C++ / C / LabVIEW / MATLAB | `theiaMCR_C-v<VERSION>-windows-x64.zip` or `theiaMCR_C-v<VERSION>-linux-x64.zip` | Extract, add `include/` to the compiler settings, link the `.lib` / `.so` (see README.md) |
    | Embedded / custom platforms | `theiaMCR_C-v<VERSION>-source.zip` | Add the source files to their own build system |
 
-3. **Verifying a download:** customers can check the files with `SHA256SUMS.txt` (`sha256sum -c SHA256SUMS.txt` on Linux, `Get-FileHash <file> -Algorithm SHA256` on Windows) or `gh attestation verify <zip> --repo cliquot22/TheiaMCR_C`. The Windows DLL is signed by Theia Technologies LLC.
+3. **Verifying a download:** customers can check the files with `SHA256SUMS.txt` (`sha256sum -c SHA256SUMS.txt` on Linux, `Get-FileHash <file> -Algorithm SHA256` on Windows) and the Linux and source packages with `gh attestation verify <zip> --repo cliquot22/TheiaMCR_C`. The Windows DLL is signed by Theia Technologies LLC (its build attestation is for the DLL before signing, checked by the signing script).
 
 4. **Python users:** the pybind11 module (`TheiaMCR_py`) is only used for development testing (`tests/test_compare_mcr.py`) and is not published (the `theiamcr-c` 3.5.0 upload on PyPI is yanked). Python users should install the TheiaMCR package:
    ```
