@@ -12,7 +12,7 @@
       3. Sign lib\TheiaMCR_C.dll with signtool (SHA-256, RFC 3161 timestamp) and verify the signature.
       4. Repackage the Windows zip without "-unsigned".
       5. Write SHA256SUMS.txt for all packages.
-      6. Upload the signed zip and SHA256SUMS.txt, remove the unsigned zip, set the release notes from history.txt.
+      6. Upload the signed zip and SHA256SUMS.txt, remove the unsigned zip, set the release notes from release-notes/vX.Y.Z.md (or history.txt).
       7. Publish the release (after a confirmation prompt) - this starts the CRA security evidence report workflow.
 
     Requirements: GitHub CLI (gh, logged in with access to the repository), Windows SDK signtool.exe,
@@ -152,21 +152,28 @@ Get-Content $sumsPath | ForEach-Object { Write-Host "  $_" }
 
 # ---------------------------------------------------------------------------------------------- release notes
 $notesPath = Join-Path $WorkDir 'release-notes.md'
-$historyPath = Join-Path (Split-Path $PSScriptRoot -Parent) 'history.txt'
-$notes = "TheiaMCR_C $Tag`n"
-if (Test-Path $historyPath) {
-    # the history.txt entry for this version (from its "v.X.Y.Z" line to the next version line)
-    $history = Get-Content $historyPath
-    $start = ($history | Select-String -Pattern ("^v\.{0}\s" -f [regex]::Escape($Version)) | Select-Object -First 1)
-    if ($start) {
-        $entry = @($history[($start.LineNumber - 1)])
-        for ($i = $start.LineNumber; $i -lt $history.Count -and $history[$i] -notmatch '^v\.\d'; $i++) { $entry += $history[$i] }
-        $notes += "`n``````text`n$($entry -join "`n")`n```````n"
-    } else {
-        Write-Warning "No v.$Version entry in history.txt; the release notes only contain the title."
+$repoRoot = Split-Path $PSScriptRoot -Parent
+$customNotes = Join-Path $repoRoot "release-notes\$Tag.md"
+$historyPath = Join-Path $repoRoot 'history.txt'
+if (Test-Path $customNotes) {
+    # written release notes for this version (release-notes/vX.Y.Z.md); they include the download check section
+    Write-Host "Release notes: release-notes\$Tag.md"
+    $notes = [IO.File]::ReadAllText($customNotes)
+} else {
+    $notes = "TheiaMCR_C $Tag`n"
+    if (Test-Path $historyPath) {
+        # the history.txt entry for this version (from its "v.X.Y.Z" line to the next version line)
+        $history = Get-Content $historyPath
+        $start = ($history | Select-String -Pattern ("^v\.{0}\s" -f [regex]::Escape($Version)) | Select-Object -First 1)
+        if ($start) {
+            $entry = @($history[($start.LineNumber - 1)])
+            for ($i = $start.LineNumber; $i -lt $history.Count -and $history[$i] -notmatch '^v\.\d'; $i++) { $entry += $history[$i] }
+            $notes += "`n``````text`n$($entry -join "`n")`n```````n"
+        } else {
+            Write-Warning "No release-notes\$Tag.md and no v.$Version entry in history.txt; the release notes only contain the title."
+        }
     }
-}
-$notes += @"
+    $notes += @"
 
 ### Verify the download
 - ``SHA256SUMS.txt``: ``sha256sum -c SHA256SUMS.txt`` (Linux) or ``Get-FileHash <file> -Algorithm SHA256`` (Windows)
@@ -175,6 +182,7 @@ $notes += @"
 
 Report security issues as described in [SECURITY.md](https://github.com/$Repo/blob/main/SECURITY.md).
 "@
+}
 [IO.File]::WriteAllText($notesPath, $notes, (New-Object Text.UTF8Encoding $false))
 
 # ---------------------------------------------------------------------------------------------- upload
