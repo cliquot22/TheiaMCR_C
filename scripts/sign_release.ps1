@@ -180,7 +180,20 @@ Write-Host "DLL SHA-256 after signing:             $((Get-FileHash $dll -Algorit
 Write-Step "Repackaging as $SignedZip"
 $signedZipPath = Join-Path $WorkDir $SignedZip
 if (Test-Path $signedZipPath) { Remove-Item $signedZipPath }
-Compress-Archive -Path $packageDir -DestinationPath $signedZipPath
+# Zip with "/" as the folder separator (the zip standard).  Compress-Archive in Windows PowerShell 5.1 writes "\",
+# which Linux unzip warns about and some zip tools extract as file names containing backslashes.
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+$zipFile = [IO.Compression.ZipFile]::Open($signedZipPath, [IO.Compression.ZipArchiveMode]::Create)
+try {
+    $baseLength = $extractDir.TrimEnd('\').Length + 1
+    foreach ($file in (Get-ChildItem $packageDir -Recurse -File)) {
+        $entryName = $file.FullName.Substring($baseLength).Replace('\', '/')
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zipFile, $file.FullName, $entryName,
+            [IO.Compression.CompressionLevel]::Optimal)
+    }
+} finally {
+    $zipFile.Dispose()
+}
 
 # ---------------------------------------------------------------------------------------------- checksums
 Write-Step 'Writing SHA256SUMS.txt'
@@ -221,7 +234,7 @@ if (Test-Path $customNotes) {
 
 ### Verify the download
 - ``SHA256SUMS.txt``: ``sha256sum -c SHA256SUMS.txt`` (Linux) or ``Get-FileHash <file> -Algorithm SHA256`` (Windows)
-- Build provenance: ``gh attestation verify <zip> --repo $Repo``
+- Build provenance (Linux and source packages): ``gh attestation verify <zip> --repo $Repo``
 - Windows: ``lib\TheiaMCR_C.dll`` is signed by Theia Technologies LLC (EV code-signing certificate)
 
 Report security issues as described in [SECURITY.md](https://github.com/$Repo/blob/main/SECURITY.md).
