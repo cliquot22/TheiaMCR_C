@@ -99,7 +99,8 @@ If a check fails, fix it on the branch and push again.
    - `CMakeLists.txt` — `project(TheiaMCR_C VERSION <VERSION>)`
    - `include/TheiaMCR.h` — `MCR_REVISION`
    - `pyproject.toml` — `version`
-   - `history.txt` — add the entry for the version. **It becomes the release notes**, so list the security fixes.
+   - `history.txt` — add the entry for the version.
+   - `release-notes/v<VERSION>.md` — the customer release notes for the GitHub release (see `release-notes/v3.5.2.md`). Without this file the `history.txt` entry is used.
 2. Merge the version change into `main` through a pull request (section 2), then tag the merged commit on `main` and push the tag:
    ```powershell
    git switch main
@@ -123,7 +124,7 @@ If a check fails, fix it on the branch and push again.
    - downloads the draft packages and verifies their build attestations
    - signs `lib\TheiaMCR_C.dll` with the EV certificate — **enter the YubiKey PIN when asked**
    - repackages the Windows zip and writes `SHA256SUMS.txt`
-   - uploads them, removes the unsigned zip, and sets the release notes from `history.txt`
+   - uploads them, removes the unsigned zip, and sets the release notes from `release-notes/v<VERSION>.md`
    - asks before publishing the release
 3. Publishing the release starts the **CRA Security Evidence Report** workflow, which attaches the evidence report and SBOM to the release.
 
