@@ -255,7 +255,14 @@ TheiaMCR::MCRControl::setLogLevel(3);  // 3 = info
 mcr.setLogLevel(3)
 ```
 
-Log levels: 0=off, 1=error, 2=warn, 3=info, 4=debug, 5=trace (shows raw byte communication).
+Log levels: 0=off, 1=error, 2=warn, 3=info, 4=debug, 5=trace (shows raw byte communication).  From C: `MCR_SetLogLevel(level)`.
+
+Where the messages go:
+
+- **Logger:** the library logs to its own spdlog logger named `TheiaMCR`.  It is registered, so the calling program can get it with `spdlog::get("TheiaMCR")` and add its own sink.  The spdlog default logger is not changed.  The logger is created by the first `MCRControl` object and shared by all of them.
+- **Console:** messages are always written to the console (standard output), format `[time] [level] TheiaMCR: message`.  Use `setLogLevel(0)` to turn all output off.
+- **Log files:** with `logFiles=true` (the default for the `MCRControl(portName)` constructor; `MCR_Create` in C) the messages are also written to `TheiaMCR.log` in `%LOCALAPPDATA%\TheiaMCR\log` (Windows) or `~/.local/share/TheiaMCR/log` (Linux).  The file rotates at 2 MB and keeps 5 old files.  If the log file can't be created, the error is logged and the library continues without a log file.  `closeLogFiles()` stops writing to the file.
+- **Levels:** the default level is info.  `moduleDebugLevel=true` turns on debug messages, `communicationDebugLevel=true` adds the command and reply bytes (trace).  Messages at info and above don't contain the user name or local paths (the log file path is only logged at debug).
 
 ---
 
