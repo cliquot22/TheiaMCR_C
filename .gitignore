@@ -1,5 +1,13 @@
 # CMake build directory — run 'cmake ..' inside a build/ subfolder
 build/
+build-tests/
+build-asan/
+build-linux/
+build-fuzz/
+build-ssh/
+# CRA test reports (copied to the CRA evidence folder)
+tests/CRA-TR-*.md
+out/
 
 # Compiled library output
 *.dll
@@ -33,6 +41,5 @@ TheiaMCR_log*/
 .DS_Store
 
 # others
-upload instructions.txt
 .archive*
-debug_procedure.txt
+debug_procedure.md

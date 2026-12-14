@@ -1,5 +1,50 @@
 # TheiaMCR_C Revision History
 
+v.3.5.2 261210 Input validation, device identification, and security fixes (based on Python TheiaMCR v.3.5.2/3.5.3)
+                bug: setRespectLimits() read past the end of the board reply when the reply was 11 bytes
+                bug: any board reply was accepted as an MCR board; the FW reply is now checked (7 bytes, 0x76...0x0D, FW 5.x or later)
+                bug: sendCmd() stopped reading at a 0x0D data byte; FW, SN, and motor setup replies are read by length
+                bug: IRC state() moved the filter for any value other than 1; only 1 and 2 are accepted
+                bug: any reply to a move command was treated as success; only the exact reply 0x74 0x00 0x0D is a successful move
+                    (0x74 0x01 0x0D = move failed; stricter than Python, which only checks byte 1, so a corrupted reply like 00 00 00 can't update the position)
+                    a failed move is logged, board communication is rechecked, the position is not updated, and the move is not repeated
+                bug: home()/moveAbs() continued after the back-away move failed; they now stop and return false (as Python)
+                test mocks reply 0x74 0x00 0x0D to move commands as the real board does (was an echo of the command byte)
+                bug: setRespectLimits() changed respectLimits on iris/IRC motors
+                bug: close() did not close the serial port if board initialization failed; a failed initialization now releases the port
+                added input parameter checks (moveAbs 0~10000, moveRel +/-10000, speeds, motor init, writeMotorSetup) before commands are built
+                moveRel(0) returns true without a move
+                speed ranges: focus/zoom 200~2000 pps (was 100~1500), iris 10~200 pps; 0 and negative speeds are rejected; IRC speed can't be changed
+                serial port is opened for exclusive use on Linux/macOS (flock + TIOCEXCL), a second open of the same port fails
+                added checkBoardCommunication()
+                readBoardSN() returns the same format as the Python module (ex. '055-008095', was '0550-008095')
+                C API: exceptions no longer cross the C interface; MCR_ReadFWRevision/MCR_ReadBoardSN return 0 on error
+                logging: log file errors don't show the log file path (user name) above DEBUG; serial port opened/closed logged at INFO
+                bug (Linux/macOS): the serial port was not set to raw input; the terminal driver changed the 0x0D reply end byte to 0x0A
+                    and removed 0x11/0x13 data bytes, so the board could not be identified.  Input processing is now off (like cfmakeraw)
+                bug: a serial port error (USB cable unplugged) during a command was polled until the reply deadline (up to ~20 s);
+                    the command now ends at once with an error.  Linux: an unplugged device is detected (read hang-up), poll() replaces select()
+                the serial port name is shortened in log messages (very long caller text can't fill the log)
+                added ISerialPort interface and unit tests with a mock MCR board (BUILD_TESTS, ctest)
+                    tests by CRA requirement (input validation, C API, fuzzing, error handling, no unintended motion, device identification,
+                    logging, robustness, serial port), libFuzzer target (BUILD_FUZZERS), Linux tests in Docker (tests/linux)
+                    tests/run_all_tests.py runs the builds and writes the CRA test report (CRA-TR-003); also on a Linux machine over SSH
+                    tests/cpp/hardware_check.cpp: hardware check with a real MCR board (Windows and Linux)
+                examples: Example_3.5.cpp and Example_3.5.py have a console menu to select the com port, lens type and examples (same as the
+                    TheiaMCR Python example); the C++ example also takes them on the command line.  The motor configuration example restores
+                    the original EEPROM values; IRC state 0 (now rejected) replaced by state 2; added a USB reconnect example
+                Python bindings: MCRControl.withSerialPort() uses a Python serial object (ex. tests/board_simulator.py MockSerial)
+                tests/test_compare_mcr.py runs the Python v. C++ comparison with the in-memory board simulator (com0com no longer needed)
+                security hardening (CRA):
+                    compiler/linker hardening: MSVC /sdl /guard:cf, ASLR/DEP/CET; GCC/Clang stack protector, _FORTIFY_SOURCE=3, full RELRO, noexecstack, CET
+                    THEIAMCR_SANITIZE option (AddressSanitizer + UndefinedBehaviorSanitizer) for testing
+                    updated bundled spdlog 1.12.0 -> 1.17.0 (fmt 9.1.0 -> 12.1.0); removed the _SECURE_SCL=0 workaround; spdlog LICENSE included
+                    pybind11 download pinned to the v3.1.0 commit (was tag v2.13.6)
+                    removed unused setupapi link dependency; getenv/strncpy replaced with bounded functions
+                    shared logger created with std::call_once; README thread-safety note (not thread-safe per object)
+                    release workflow: tests must pass, build attestations, draft release; scripts/sign_release.ps1 signs the
+                        Windows DLL (EV certificate), adds SHA256SUMS.txt and publishes; actions pinned to commit SHAs, least-privilege permissions
+                    the Python bindings are a development test tool and are no longer published to PyPI
 v.3.5.1 260713 Synchronized with Python TheiaMCR v.3.5.1
                 build: Removed VCPKG references, transitioned to direct GitHub downloads
                 build: Fixed MSVC compilation errors by disabling _SECURE_SCL for spdlog fmt library

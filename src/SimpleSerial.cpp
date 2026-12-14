@@ -2,12 +2,17 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <chrono>
+#include <thread>
 #else
 #include <unistd.h>
 #include <fcntl.h>
 #include <termios.h>
 #include <sys/ioctl.h>
-#include <sys/select.h>
+#include <poll.h>
+#include <sys/file.h>
+#include <cerrno>
+#include <cstring>
 #endif
 
 SimpleSerial::SimpleSerial() {
@@ -24,6 +29,11 @@ SimpleSerial::~SimpleSerial() {
 
 bool SimpleSerial::open(const std::string& portName, int baudRate) {
     close();
+    lastErr.clear();
+    if (portName.empty()) {
+        lastErr = "port name is empty";
+        return false;
+    }
 
 #ifdef _WIN32
     std::string fullPortName = "\\\\.\\" + portName;
@@ -31,6 +41,14 @@ bool SimpleSerial::open(const std::string& portName, int baudRate) {
         GENERIC_READ | GENERIC_WRITE, 0, NULL,
         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hComm == INVALID_HANDLE_VALUE) {
+        // share mode 0: Windows refuses a second open of a port that is already open
+        DWORD e = GetLastError();
+        if (e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION)
+            lastErr = "port is already in use";
+        else if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND)
+            lastErr = "port not found";
+        else
+            lastErr = "open failed (Windows error " + std::to_string(e) + ")";
         return false;
     }
     hSerial = hComm;
@@ -38,7 +56,9 @@ bool SimpleSerial::open(const std::string& portName, int baudRate) {
     DCB dcb = {0};
     dcb.DCBlength = sizeof(dcb);
     if (!GetCommState(static_cast<HANDLE>(hSerial), &dcb)) {
-        close();
+        lastErr = "not a serial port";
+        CloseHandle(hComm);
+        hSerial = INVALID_HANDLE_VALUE;
         return false;
     }
     dcb.BaudRate          = CBR_115200;
@@ -54,7 +74,9 @@ bool SimpleSerial::open(const std::string& portName, int baudRate) {
     dcb.fInX              = FALSE;
     dcb.fRtsControl       = RTS_CONTROL_ENABLE;
     if (!SetCommState(static_cast<HANDLE>(hSerial), &dcb)) {
-        close();
+        lastErr = "serial port settings could not be applied";
+        CloseHandle(hComm);
+        hSerial = INVALID_HANDLE_VALUE;
         return false;
     }
 
@@ -66,12 +88,28 @@ bool SimpleSerial::open(const std::string& portName, int baudRate) {
 #else
     fd = ::open(portName.c_str(), O_RDWR | O_NOCTTY | O_NDELAY);
     if (fd == -1) {
+        if (errno == EBUSY) lastErr = "port is already in use";
+        else lastErr = std::strerror(errno);
         return false;
     }
+
+    // Exclusive use of the port (Linux/macOS allow several opens of the same device by default).
+    // flock() locks the device for every other open, in this process or another one, and also works
+    // through symlinks (e.g. /dev/serial/by-id/...).  TIOCEXCL also blocks other non-root opens of the tty.
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        lastErr = (errno == EWOULDBLOCK) ? "port is already in use" : std::strerror(errno);
+        ::close(fd);
+        fd = -1;
+        return false;
+    }
+#ifdef TIOCEXCL
+    ioctl(fd, TIOCEXCL);
+#endif
     fcntl(fd, F_SETFL, 0); // Clear non-blocking
 
     struct termios tty;
     if (tcgetattr(fd, &tty) != 0) {
+        lastErr = "not a serial port";
         ::close(fd);
         fd = -1;
         return false;
@@ -81,7 +119,9 @@ bool SimpleSerial::open(const std::string& portName, int baudRate) {
     cfsetispeed(&tty, B115200);
 
     tty.c_cflag = (tty.c_cflag & ~CSIZE) | CS8;
-    tty.c_iflag &= ~IGNBRK;
+    // Raw byte transfer (like cfmakeraw): without this the terminal driver changes reply bytes
+    // (ICRNL turns the 0x0D end byte into 0x0A, IXON/IXOFF remove 0x11/0x13 data bytes, ISTRIP clears bit 7)
+    tty.c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON | IXOFF | IXANY);
     tty.c_lflag = 0; // Raw input
     tty.c_oflag = 0; // Raw output
     tty.c_cc[VMIN] = 0;
@@ -92,6 +132,7 @@ bool SimpleSerial::open(const std::string& portName, int baudRate) {
     tty.c_cflag &= ~CRTSCTS;
 
     if (tcsetattr(fd, TCSANOW, &tty) != 0) {
+        lastErr = "serial port settings could not be applied";
         ::close(fd);
         fd = -1;
         return false;
@@ -112,13 +153,18 @@ void SimpleSerial::close() {
                   PURGE_RXABORT | PURGE_RXCLEAR | PURGE_TXABORT | PURGE_TXCLEAR);
         CloseHandle(static_cast<HANDLE>(hSerial));
         hSerial = INVALID_HANDLE_VALUE;
+        // Give Windows time to fully release the COM port handle before it can be opened again
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 #else
     if (fd != -1) {
         // v.3.5.1 bug fix: flush buffers before closing
         tcdrain(fd);  // Wait for output to drain
         tcflush(fd, TCIOFLUSH);  // Flush input and output
-        ::close(fd);
+#ifdef TIOCNXCL
+        ioctl(fd, TIOCNXCL);
+#endif
+        ::close(fd);             // also releases the flock()
         fd = -1;
     }
 #endif
@@ -138,7 +184,7 @@ int SimpleSerial::write(const std::vector<uint8_t>& data) {
     }
     return static_cast<int>(bytesWritten);
 #else
-    return ::write(fd, data.data(), data.size());
+    return static_cast<int>(::write(fd, data.data(), data.size()));
 #endif
 }
 
@@ -164,23 +210,23 @@ int SimpleSerial::read(std::vector<uint8_t>& data, size_t maxLen, int timeoutMs)
     data = buffer;
     return static_cast<int>(bytesRead);
 #else
-    struct timeval timeout;
-    timeout.tv_sec = timeoutMs / 1000;
-    timeout.tv_usec = (timeoutMs % 1000) * 1000;
-
-    fd_set read_fds;
-    FD_ZERO(&read_fds);
-    FD_SET(fd, &read_fds);
-
-    int r = select(fd + 1, &read_fds, NULL, NULL, &timeout);
-    if (r <= 0) return r; // 0 for timeout, -1 for error
+    // poll() instead of select(): select() can't handle file descriptors >= FD_SETSIZE (1024)
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int r = poll(&pfd, 1, timeoutMs > 0 ? timeoutMs : 0);
+    if (r < 0) return (errno == EINTR) ? 0 : -1;
+    if (r == 0) return 0;                                   // timeout, no data
+    if (!(pfd.revents & POLLIN)) return -1;                 // POLLERR / POLLHUP / POLLNVAL: device gone
 
     std::vector<uint8_t> buffer(maxLen);
-    int n = ::read(fd, buffer.data(), maxLen);
-    if (n < 0) return -1;
-    buffer.resize(n);
+    ssize_t n = ::read(fd, buffer.data(), maxLen);
+    if (n < 0) return (errno == EAGAIN || errno == EINTR) ? 0 : -1;
+    if (n == 0) return -1;      // readable but no data: the device was disconnected (hang-up)
+    buffer.resize(static_cast<size_t>(n));
     data = buffer;
-    return n;
+    return static_cast<int>(n);
 #endif
 }
 

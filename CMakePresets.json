@@ -31,6 +31,15 @@
         "ENABLE_PYTHON_BINDINGS": "ON",
         "BUILD_EXAMPLES": "ON"
       }
+    },
+    {
+      "name": "tests",
+      "displayName": "With unit tests (mock MCR board)",
+      "inherits": "default",
+      "binaryDir": "${sourceDir}/build-tests",
+      "cacheVariables": {
+        "BUILD_TESTS": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -45,6 +54,16 @@
       "displayName": "Release",
       "configurePreset": "python-examples",
       "configuration": "Release"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "tests",
+      "configurePreset": "tests",
+      "configuration": "Debug",
+      "output": {
+        "outputOnFailure": true
+      }
     }
   ]
 }

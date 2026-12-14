@@ -27,6 +27,7 @@ THEIAMCR_API void MCR_SetLogLevel(int level);
 
 // Board Functions
 THEIAMCR_API int MCR_IsInitialized(MCRControlHandle handle);
+// Read functions return 1 on success, 0 on error (buffer is set to an empty string)
 THEIAMCR_API int MCR_ReadFWRevision(MCRControlHandle handle, char* buffer, int maxLen);
 THEIAMCR_API int MCR_ReadBoardSN(MCRControlHandle handle, char* buffer, int maxLen);
 

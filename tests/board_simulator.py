@@ -120,7 +120,7 @@ class BoardSimulator:
 
         # ---- Motor move commands ----
         elif b0 in (0x62, 0x66, 0x73):
-            resp = bytes([b0, 0x00, 0x0D])
+            resp = bytes([0x74, 0x00, 0x0D])     # the real board (FW 5.3.1) replies 0x74 0x00 0x0D when a move is done
             # Simulate motor travel time: delay = steps / speed (seconds).
             # cmd layout: [cmd, motor_id, steps_hi, steps_lo, 0x01, spd_hi, spd_lo, 0x0D]
             if len(cmd) >= 7:

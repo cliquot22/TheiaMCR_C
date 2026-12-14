@@ -4,6 +4,60 @@
 
 namespace py = pybind11;
 
+namespace {
+// Serial port backed by a Python object with the pyserial interface used by the Python TheiaMCR module:
+// write(bytes) -> int, read(size) -> bytes, in_waiting, close().  Lets tests run the C++ library against an
+// in-memory board simulator (tests/board_simulator.py MockSerial) without a real or virtual com port.
+class PySerialPort : public ISerialPort {
+public:
+    explicit PySerialPort(py::object obj) : obj(std::move(obj)) {}
+    ~PySerialPort() override {
+        py::gil_scoped_acquire gil;
+        obj = py::object();
+    }
+
+    bool open(const std::string&, int = 115200) override {
+        py::gil_scoped_acquire gil;
+        if (py::hasattr(obj, "is_open")) {
+            try { obj.attr("is_open") = true; } catch (const py::error_already_set&) {}
+        }
+        opened = true;
+        return true;
+    }
+    void close() override {
+        py::gil_scoped_acquire gil;
+        if (opened && py::hasattr(obj, "close")) obj.attr("close")();
+        opened = false;
+    }
+    bool isOpen() const override { return opened; }
+
+    int write(const std::vector<uint8_t>& data) override {
+        if (!opened) return -1;
+        py::gil_scoped_acquire gil;
+        py::bytes b(reinterpret_cast<const char*>(data.data()), data.size());
+        py::object n = obj.attr("write")(b);
+        return n.is_none() ? static_cast<int>(data.size()) : n.cast<int>();
+    }
+    int read(std::vector<uint8_t>& data, size_t maxLen, int = 500) override {
+        data.clear();
+        if (!opened) return -1;
+        py::gil_scoped_acquire gil;
+        std::string s = obj.attr("read")(maxLen).cast<py::bytes>();
+        data.assign(s.begin(), s.end());
+        return static_cast<int>(data.size());
+    }
+    int inWaiting() override {
+        if (!opened) return -1;
+        py::gil_scoped_acquire gil;
+        return obj.attr("in_waiting").cast<int>();
+    }
+
+private:
+    py::object obj;
+    bool opened = false;
+};
+} // anonymous namespace
+
 PYBIND11_MODULE(TheiaMCR_py, m) {
     m.doc() = "TheiaMCR C++ Python Bindings (Native pybind11 Module)";
 
@@ -41,6 +95,20 @@ PYBIND11_MODULE(TheiaMCR_py, m) {
              py::arg("moduleDebugLevel") = false,
              py::arg("communicationDebugLevel") = false,
              py::arg("logFiles") = true)
+        .def_static("withSerialPort",
+             [](py::object serialPort, const std::string& serialPortName,
+                bool moduleDebugLevel, bool communicationDebugLevel, bool logFiles) {
+                return std::make_unique<TheiaMCR::MCRControl>(
+                    std::make_unique<PySerialPort>(std::move(serialPort)), serialPortName,
+                    logFiles, moduleDebugLevel, communicationDebugLevel);
+             },
+             py::arg("serialPort"),
+             py::arg("serialPortName") = "MOCK",
+             py::arg("moduleDebugLevel") = false,
+             py::arg("communicationDebugLevel") = false,
+             py::arg("logFiles") = false,
+             "Create an MCRControl that uses a Python serial port object (write/read/in_waiting/close), "
+             "e.g. tests/board_simulator.py MockSerial, instead of an OS com port.")
         .def_property_readonly("boardInitialized", &TheiaMCR::MCRControl::isInitialized)
         .def_property_readonly("MCRInitialized", &TheiaMCR::MCRControl::isInitialized)
         .def("isInitialized", &TheiaMCR::MCRControl::isInitialized)
@@ -50,6 +118,7 @@ PYBIND11_MODULE(TheiaMCR_py, m) {
         .def_readonly("zoom", &TheiaMCR::MCRControl::zoom)
         .def_readonly("iris", &TheiaMCR::MCRControl::iris)
         .def_readonly("IRC", &TheiaMCR::MCRControl::IRC)
+        .def("checkBoardCommunication", &TheiaMCR::MCRControl::checkBoardCommunication)
         .def("close", &TheiaMCR::MCRControl::close)
         .def("closeLogFiles", &TheiaMCR::MCRControl::closeLogFiles)
         .def("focusInit", &TheiaMCR::MCRControl::focusInit, py::arg("steps"), py::arg("pi"), py::arg("move") = true, py::arg("accel") = 0, py::arg("homingSpeed") = -1)

@@ -5,7 +5,7 @@
 This repository is the C++ port of the [TheiaMCR Python module](https://github.com/cliquot22/TheiaMCR). It provides:
 - A native **C++ library** (`TheiaMCR.h / TheiaMCR.cpp`) with the full motor control API
 - A **C-linkage shared library** (`TheiaMCR_C.dll` / `libTheiaMCR_C.so`) callable from C, C++, or any language that loads shared libraries (e.g. Python `ctypes`, LabVIEW, MATLAB)
-- A **pybind11 Python module** (`TheiaMCR_py.pyd`) with native-speed Python bindings to the same C++ class
+- An optional **pybind11 Python module** (`TheiaMCR_py`) used for development testing (comparison with the Python module); it is not distributed
 
 ---
 
@@ -15,12 +15,13 @@ This repository is the C++ port of the [TheiaMCR Python module](https://github.c
 |---|---|
 | Writing a **C++ application** | `TheiaMCR.h` — native C++ class, full API |
 | Calling from **C**, LabVIEW, MATLAB, or any non-Python language | `TheiaMCR_C.dll` — C-linkage shared library via `TheiaMCR_C.h` |
-| Writing a **Python script** that needs maximum performance or access to the full C++ API | `TheiaMCR_py` — pybind11 module (built alongside the C library) |
-| Writing a **Python script** using only pip, no compilation needed | [`TheiaMCR` on PyPI](https://github.com/cliquot22/TheiaMCR) — pure-Python package |
+| Writing a **Python script** | [`TheiaMCR` on PyPI](https://github.com/cliquot22/TheiaMCR) — pure-Python package with the same API |
 
 **TheiaMCR_C.cpp** implements the flat C-linkage wrapper (`MCR_Create`, `MCR_Focus_MoveAbs`, etc.). Use it when you need a stable ABI that any language can call without a C++ compiler or Python interpreter on the target.
 
-**TheiaMCR_pybind11.cpp** exposes the native C++ class directly to Python. The resulting `TheiaMCR_py` module mirrors the Python `TheiaMCR` package API almost exactly, so existing Python code is easy to port, while running at native C++ speed. Choose this when Python is your target language and you want the full feature set with no pip dependency.
+**TheiaMCR_pybind11.cpp** exposes the native C++ class to Python (`TheiaMCR_py`, built with `-DENABLE_PYTHON_BINDINGS=ON`). It is used to test the C++ library against the Python `TheiaMCR` module (`tests/test_compare_mcr.py`) and is not released; Python users should use the `TheiaMCR` package.
+
+The library is released only as GitHub release packages (prebuilt binaries and source) from this repository.
 
 ---
 
@@ -167,15 +168,17 @@ Each motor (`focus`, `zoom`, `iris`) supports:
 | Function | Description |
 |---|---|
 | `motor.home()` | Move to the PI limit-switch home position |
-| `motor.moveAbs(step)` | Move to an absolute step number |
-| `motor.moveRel(steps, correctForBL=true)` | Move by a relative number of steps with optional backlash correction |
-| `motor.setMotorSpeed(speed)` | Set speed in pps (focus/zoom: 100–1500; iris: 10–200) |
-| `motor.setHomingSpeed(speed)` | Set homing speed in pps |
+| `motor.moveAbs(step)` | Move to an absolute step number (0–10000) |
+| `motor.moveRel(steps, correctForBL=true)` | Move by a relative number of steps (±10000) with optional backlash correction; 0 steps is no move |
+| `motor.setMotorSpeed(speed)` | Set speed in pps (focus/zoom: 200–2000; iris: 10–200) |
+| `motor.setHomingSpeed(speed)` | Set homing speed in pps (same ranges) |
 | `motor.setRespectLimits(state)` | Enable/disable enforcement of the PI limit position |
 | `motor.readMotorSetup()` | Read motor configuration from board EEPROM |
 | `motor.writeMotorSetup(...)` | Write motor configuration to board EEPROM |
 
 IRC filter: `MCR.IRC.state(1)` (visible/IR-cut) or `MCR.IRC.state(2)` (clear filter).
+
+Input parameters are checked before a command is sent to the board.  An out of range value (including a speed of 0 or a negative speed) is rejected: the function returns `false` / `-1` / `0`, logs a warning, and the motor does not move.  The optional `speed` argument of `moveAbs`/`moveRel` uses the current speed when it is 0.
 
 ### Motor variables
 
@@ -197,6 +200,7 @@ IRC filter: `MCR.IRC.state(1)` (visible/IR-cut) or `MCR.IRC.state(2)` (clear fil
 |---|---|
 | `MCR.readFWRevision()` | Returns firmware version string (e.g. `"5.3.1.0.0"`) |
 | `MCR.readBoardSN()` | Returns board serial number string |
+| `MCR.checkBoardCommunication()` | Check the board still replies (reopens the serial port once if not) |
 | `MCR.close()` | Close the serial port and release resources |
 | `MCR.closeLogFiles()` | Stop logging to file; console logging continues |
 | `MCRControl::setLogLevel(level)` | Library-wide log level: 0=off 1=error 2=warn 3=info 4=debug 5=trace |
@@ -209,8 +213,32 @@ See the `Examples/` folder:
 
 | File | Description |
 |---|---|
-| `Examples/cpp/Example_3.5.cpp` | Native C++ example — build with `cmake -DBUILD_EXAMPLES=ON ..` |
-| `Examples/python/Example_3.5.py` | Python pybind11 example — run after building the `TheiaMCR_py` target |
+| `Examples/cpp/Example_3.5.cpp` | Native C++ example with a console menu to select the com port, lens type and examples, or run without prompts: `Example_3.5 COM10 TL1250 1 3`.  Build with `cmake -B build -DBUILD_EXAMPLES=ON` and `cmake --build build --config Release --target Example_3.5` |
+| `Examples/python/Example_3.5.py` | Python bindings example with the same console menu (a development tool: customers using Python use the TheiaMCR Python module).  Build the `TheiaMCR_py` target first (`-DENABLE_PYTHON_BINDINGS=ON`) |
+
+---
+
+## Unit tests
+
+The unit tests use a byte-level mock MCR board, so no hardware or virtual com port is needed.  They cover input validation (C++ and C interfaces), error handling, command and board reply fuzzing, no unintended motor movement, board identification, logging, robustness (time-outs, unplugging the board, memory use) and the serial port class.
+
+```
+cmake --preset tests
+cmake --build build-tests --config Debug
+ctest --preset tests
+```
+
+Run `build-tests/Debug/TheiaMCR_tests.exe -v` to see the library log output, `--list` to list the tests, or pass part of a test name to run only matching tests.  `python tests/run_all_tests.py` runs the tests in several build configurations (Windows, and Linux in Docker with sanitizers and libFuzzer) and writes the CRA test report.  See [tests/README.md](tests/README.md).
+
+---
+
+## Thread safety
+
+TheiaMCR_C is **not thread-safe**, which is the usual rule for C++ libraries (the C++ standard library containers work the same way):
+- Use each `MCRControl` object (or C API handle), and its `focus`, `zoom`, `iris` and `IRC` motors, from one thread at a time.  A host application that calls it from more than one thread must serialize the calls (for example a single control thread or an application-level mutex).
+- Different `MCRControl` objects, each connected to a different port, may be used from different threads.  The shared logger is created safely the first time any object is created.
+- Only one connection to a serial port is allowed: a second `MCRControl` for a port that is already open fails to open it (Windows com ports are exclusive; on Linux/macOS the port is locked).
+- `MCRControl::setLogLevel()` and `closeLogFiles()` affect all objects; call them from one thread.
 
 ---
 

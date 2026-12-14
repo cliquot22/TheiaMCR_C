@@ -26,26 +26,16 @@ Adjust PYTHON_MODULE_PATH below to wherever TheiaMCR.py is installed.
 
 C++ module
 ----------
-The C++ tests require:
-  1. The TheiaMCR_py.pyd module (build the 'TheiaMCR_py' target in VS Code).
-  2. A virtual COM port pair for the simulated board.
-     - Install com0com (https://sourceforge.net/projects/com0com/)
-     - Create a pair, then set SIM_PORT / TEST_PORT below. 
-         Run "setupPC" in C:/Program Files (x86)/com0com to make changes (setup as com8-com11)
-  C++ tests are automatically skipped if the .pyd is not found or the virtual
-  ports are not available.
+The C++ tests require the TheiaMCR_py.pyd module (v.3.5.2 or later; build the 'TheiaMCR_py'
+target with ENABLE_PYTHON_BINDINGS=ON).  The newest TheiaMCR_py found in build/ or build-tests/ is
+used.  No com port or com0com is needed: both modules talk to the same in-memory BoardSimulator
+through MockSerial (the C++ module through MCRControl.withSerialPort()).
+C++ tests are automatically skipped if the .pyd is not found.
 
 Known differences (as of this writing)
 ---------------------------------------
-  1. readBoardSN format:
-       Python : "055-000102"  (strips last char of 4-digit prefix → 3 digits)
-       C++    : "0550-000102" (keeps all 4 digits, uppercase)
-  2. IRC Motor.state() parameters:
-       Python : 50 steps at 1000 pps
-       C++    : 100 steps at 400 pps
-  3. FW version check on init:
-       Python : rejects if major version < 5
-       C++    : accepts any non-empty string
+  None known.  Resolved in C++ v.3.5.1/3.5.2: readBoardSN format ("055-000102" in both), IRC state()
+  parameters (50 steps at 1000 pps in both), FW version check on init (major version < 5 rejected in both).
 """
 # pyright: reportOptionalMemberAccess=false
 
@@ -70,19 +60,21 @@ PYTHON_MODULE_PATH = os.path.join(
     'OneDrive - Theia Technologies', 'Documents', 'Python', 'TheiaMCR'
 )
 
-# Virtual COM port pair for C++ tests (change to match your com0com setup)
-SIM_PORT  = 'COM8'    # Simulator end (SimulatorThread listens here)
-TEST_PORT = 'COM11'   # Module-under-test end (C++ MCRControl connects here)
-
 # ---------------------------------------------------------------------------
 # Hardware port configuration  (set HARDWARE_PORT to enable hardware tests)
 # ---------------------------------------------------------------------------
 # Set HARDWARE_PORT to the COM port of the real MCR600 board, e.g. 'COM4'.
 # Leave as None to skip all hardware tests.
+# The environment variables MCR_HARDWARE_PORT ('none' to skip) and MCR_HARDWARE_LENS override these values.
 HARDWARE_PORT = 'COM4'
 
 # Lens type: 'TL1250' or 'TL410'
 HARDWARE_LENS = 'TL1250'
+
+HARDWARE_PORT = os.environ.get('MCR_HARDWARE_PORT', HARDWARE_PORT)
+if HARDWARE_PORT is not None and HARDWARE_PORT.lower() == 'none':
+    HARDWARE_PORT = None
+HARDWARE_LENS = os.environ.get('MCR_HARDWARE_LENS', HARDWARE_LENS)
 
 # Motor parameters for the chosen lens
 _LENS_PARAMS = {
@@ -103,20 +95,24 @@ def _import_python_mcr():
     return py_mcr
 
 def _import_cpp_mcr():
-    """Import the compiled C++ pybind11 TheiaMCR_py module."""
-    for path in [
-        os.path.join(REPO_ROOT, 'build', 'Debug'),
-        os.path.join(REPO_ROOT, 'build', 'Release'),
-        os.path.join(REPO_ROOT, 'build'),
-    ]:
-        if os.path.isdir(path):
-            for fn in os.listdir(path):
-                if fn.startswith('TheiaMCR_py') and (fn.endswith('.pyd') or fn.endswith('.so')):
-                    if path not in sys.path:
-                        sys.path.insert(0, path)
-                    import TheiaMCR_py as cpp_mcr  # type: ignore
-                    return cpp_mcr
-    return None
+    """Import the compiled C++ pybind11 TheiaMCR_py module (the most recently built one)."""
+    found = []
+    for build in ('build', 'build-tests'):
+        for sub in ('Debug', 'Release', ''):
+            path = os.path.join(REPO_ROOT, build, sub)
+            if os.path.isdir(path):
+                for fn in os.listdir(path):
+                    if fn.startswith('TheiaMCR_py') and (fn.endswith('.pyd') or fn.endswith('.so')):
+                        found.append((os.path.getmtime(os.path.join(path, fn)), path))
+    if not found:
+        return None
+    path = max(found)[1]
+    sys.path.insert(0, path)
+    import TheiaMCR_py as cpp_mcr  # type: ignore
+    if not hasattr(cpp_mcr.MCRControl, 'withSerialPort'):
+        print(f'[warn] TheiaMCR_py in {path} is older than v.3.5.2 (no withSerialPort) – rebuild the TheiaMCR_py target')
+        return None
+    return cpp_mcr
 
 # ---------------------------------------------------------------------------
 # Availability flags
@@ -133,9 +129,7 @@ except Exception as e:
 CPP_MCR = _import_cpp_mcr()
 CPP_AVAILABLE = CPP_MCR is not None
 
-from board_simulator import BoardSimulator, MockSerial, SimulatorThread, virtual_ports_available
-
-VIRTUAL_PORTS_AVAILABLE = virtual_ports_available(SIM_PORT, TEST_PORT)
+from board_simulator import BoardSimulator, MockSerial
 
 # Counter for unique mock port names — avoids the MCRControl singleton reusing
 # a stale instance that references an old MockSerial from a previous test.
@@ -163,6 +157,12 @@ def make_python_mcr(sim: BoardSimulator, logFiles: bool = False):
     patcher.start()
     MCR = PY_MCR.MCRControl(serialPortName=port_name, logFiles=logFiles)
     return MCR, mock, patcher
+
+
+def make_cpp_mcr(sim: BoardSimulator):
+    """Return a C++ MCRControl wired to the simulator through MockSerial (no com port needed)."""
+    CPP_MCR.MCRControl.setLogLevel(1)   # errors only during tests
+    return CPP_MCR.MCRControl.withSerialPort(MockSerial(sim), 'MOCK', logFiles=False)
 
 
 def stop_python_mcr(MCR, patcher):
@@ -388,41 +388,22 @@ class TestPythonModule(unittest.TestCase):
 
 
 # ===========================================================================
-# Test suite: C++ module (skipped unless virtual COM ports are available)
+# Test suite: C++ module (in-memory board simulator)
 # ===========================================================================
 
-@unittest.skipUnless(CPP_AVAILABLE, 'TheiaMCR_py.pyd not found – build the TheiaMCR_py target')
-@unittest.skipUnless(VIRTUAL_PORTS_AVAILABLE,
-                     f'Virtual COM port pair ({SIM_PORT}/{TEST_PORT}) not available – '
-                     f'install com0com and create the pair')
+@unittest.skipUnless(CPP_AVAILABLE, 'TheiaMCR_py.pyd (v.3.5.2+) not found – build the TheiaMCR_py target')
 class TestCppModule(unittest.TestCase):
     """
-    Tests for the C++ TheiaMCR_py module using a real virtual COM port pair.
-    The SimulatorThread opens SIM_PORT and the C++ module connects to TEST_PORT.
+    Tests for the C++ TheiaMCR_py module.
+    The C++ module talks to an in-memory BoardSimulator through MockSerial.
     """
 
     def setUp(self):
-        self.sim_thread = SimulatorThread(SIM_PORT)
-        self.sim_thread.start()
-        # Wait for the simulator thread to open the port and enter its read loop.
-        # com0com can buffer the first bytes before the thread is ready; 0.5s is
-        # enough headroom on typical hardware.
-        import time; time.sleep(0.5)
-        CPP_MCR.MCRControl.setLogLevel(1)   # errors only during tests
-        self.MCR = CPP_MCR.MCRControl(
-            serialPortName=TEST_PORT,
-            moduleDebugLevel=False,
-            communicationDebugLevel=False,
-            logFiles=False,
-        )
+        self.sim = BoardSimulator()
+        self.MCR = make_cpp_mcr(self.sim)
 
     def tearDown(self):
         self.MCR.close()
-        self.sim_thread.stop()
-
-    @property
-    def sim(self) -> BoardSimulator:
-        return self.sim_thread.simulator
 
     def _init_motors(self, move: bool = False):
         self.sim.clear_history()
@@ -443,11 +424,11 @@ class TestCppModule(unittest.TestCase):
 
     def test_read_board_sn(self):
         sn = self.MCR.readBoardSN()
-        # C++ format: 4-digit prefix (no stripping) + 6-digit suffix, uppercase
+        # same format as the Python module: 3-digit prefix + 6-digit suffix
         # SN_BYTES = [0x05, 0x50, 0x00, 0x01, 0x02, 0x03]
-        # %02X%02X = "0550"
+        # "0550" with the last digit dropped = "055"
         # resp[size-4..size-2] = [0x01,0x02,0x03] → "010203"
-        self.assertEqual(sn, '0550-010203')
+        self.assertEqual(sn, '055-010203')
 
     # ---- motor moves -------------------------------------------------------
 
@@ -501,8 +482,6 @@ class TestCppModule(unittest.TestCase):
 
 @unittest.skipUnless(PY_AVAILABLE and CPP_AVAILABLE,
                      'Both Python and C++ modules required for comparison tests')
-@unittest.skipUnless(VIRTUAL_PORTS_AVAILABLE,
-                     f'Virtual COM port pair ({SIM_PORT}/{TEST_PORT}) needed for C++ side')
 class TestModuleComparison(unittest.TestCase):
     """
     Runs identical operations on both modules and compares the bytes sent
@@ -523,18 +502,14 @@ class TestModuleComparison(unittest.TestCase):
 
     def _run_operation_cpp(self, operation_fn) -> list[bytes]:
         """Run operation_fn(MCR) on the C++ module and return commands sent."""
-        sim_thread = SimulatorThread(SIM_PORT)
-        sim_thread.start()
-        import time; time.sleep(0.5)
-        CPP_MCR.MCRControl.setLogLevel(1)
-        MCR = CPP_MCR.MCRControl(TEST_PORT, False, False, False)
-        sim_thread.simulator.clear_history()
+        sim = BoardSimulator()
+        MCR = make_cpp_mcr(sim)
+        sim.clear_history()
         try:
             operation_fn(MCR)
         finally:
             MCR.close()
-            sim_thread.stop()
-        return sim_thread.simulator.commands_sent()
+        return sim.commands_sent()
 
     def _assert_commands_match(self, py_cmds: list[bytes], cpp_cmds: list[bytes],
                                 operation_name: str):
@@ -817,26 +792,13 @@ class TestHardwareComparison(unittest.TestCase):
             self.assertEqual(py_result[i], cpp_result[i],
                              f'{label}: Python={py_result[i]} C++={cpp_result[i]}')
 
-    def test_compare_board_sn_digits(self):
-        """
-        Board SN digits should match even though the format differs:
-          Python : "055-XXXXXX"   (3-digit prefix, lowercase)
-          C++    : "0550-XXXXXX"  (4-digit prefix, uppercase)
-        """
+    def test_compare_board_sn(self):
+        """Board SN should be identical in both modules (ex. "055-XXXXXX")."""
         py_sn  = self._run_python(lambda MCR: MCR.MCRBoard.readBoardSN(), move=False)
         cpp_sn = self._run_cpp(lambda MCR: MCR.readBoardSN(), move=False)
         print(f'\n  Python SN: {py_sn}   C++ SN: {cpp_sn}')
         self.assertTrue(py_sn  and len(py_sn)  > 0, 'Python SN empty')
-        self.assertTrue(cpp_sn and len(cpp_sn) > 0, 'C++ SN empty')
-        # Strip formatting and compare digits only
-        py_digits  = ''.join(c for c in py_sn  if c.isalnum())
-        cpp_digits = ''.join(c for c in cpp_sn if c.isalnum()).lower()
-        # Python drops the last char of the 4-digit hex prefix → 3 chars
-        # C++ keeps all 4.  Verify the suffix (after '-') matches.
-        py_suffix  = py_sn.split('-')[-1].lower()
-        cpp_suffix = cpp_sn.split('-')[-1].lower()
-        self.assertEqual(py_suffix, cpp_suffix,
-                         f'SN suffix differs: Python={py_sn} C++={cpp_sn}')
+        self.assertEqual(py_sn, cpp_sn, f'SN differs: Python={py_sn} C++={cpp_sn}')
 
     def test_compare_focus_init_result(self):
         """focusInit(move=True) should home the motor on both modules."""
@@ -885,8 +847,8 @@ class TestHardwareComparison(unittest.TestCase):
 
         py_result  = self._run_python(op)
         cpp_result = self._run_cpp(op)
-        print(f'\n  Python: home\u2192{py_result[1]}, moveRel(-200)\u2192{py_result[2]}, ok={py_result[0]}')
-        print(f'  C++   : home\u2192{cpp_result[1]}, moveRel(-200)\u2192{cpp_result[2]}, ok={cpp_result[0]}')
+        print(f'\n  Python: home->{py_result[1]}, moveRel(-200)->{py_result[2]}, ok={py_result[0]}')
+        print(f'  C++   : home->{cpp_result[1]}, moveRel(-200)->{cpp_result[2]}, ok={cpp_result[0]}')
         self.assertTrue(py_result[0]  == 0,    f'Python moveRel failed: {py_result[0]}')
         self.assertTrue(cpp_result[0] == True,  f'C++ moveRel failed: {cpp_result[0]}')
         self.assertEqual(py_result[2], cpp_result[2],

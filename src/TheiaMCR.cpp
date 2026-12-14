@@ -3,6 +3,9 @@
 #include <chrono>
 #include <thread>
 #include <cmath>
+#include <algorithm>
+#include <mutex>
+#include <cstdlib>
 #include <spdlog/spdlog.h>
 #include <spdlog/sinks/rotating_file_sink.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
@@ -16,13 +19,37 @@
 #define MCR_LOG_TRACE(...) do { if(g_logger) g_logger->trace(__VA_ARGS__); } while(0)
 
 namespace {
+    // motor IDs as specified in the motor control documentation
+    constexpr uint8_t MCR_FOCUS_MOTOR_ID = 0x01;
+    constexpr uint8_t MCR_ZOOM_MOTOR_ID  = 0x02;
+    constexpr uint8_t MCR_IRIS_MOTOR_ID  = 0x03;
+    constexpr uint8_t MCR_IRC_MOTOR_ID   = 0x04;
+
+    constexpr int MCR_FZ_DEFAULT_SPEED   = 1200;   // (pps)
+    constexpr int MCR_IRIS_DEFAULT_SPEED = 100;    // (pps)
+    constexpr int MCR_IRC_DEFAULT_SPEED  = 1000;   // (pps) 1ms/pulse
+    constexpr int MCR_IRC_SWITCH_TIME    = 50;     // (ms)
+    constexpr int MCR_HARDSTOP_TOLERANCE = 200;
+    constexpr int MCR_BACKLASH_OVERSHOOT = 60;
+
+    // reply lengths for commands whose data bytes can include 0x0D
+    constexpr size_t FW_REPLY_LENGTH          = 7;
+    constexpr size_t SN_REPLY_LENGTH          = 8;
+    constexpr size_t MOTOR_SETUP_REPLY_LENGTH = 12;
+
     std::shared_ptr<spdlog::logger> g_logger;
+    std::once_flag g_loggerOnce;   // the shared logger is created once, even if instances are created on several threads
     std::shared_ptr<spdlog::sinks::rotating_file_sink_mt> g_fileSink;
 
     std::string getLogDir() {
 #ifdef _WIN32
-        const char* base = std::getenv("LOCALAPPDATA");
-        return std::string(base ? base : ".") + "\\TheiaMCR\\log";
+        // _dupenv_s: bounded, allocating copy of the environment variable (getenv is deprecated by /sdl)
+        char* base = nullptr;
+        size_t len = 0;
+        std::string dir = ".";
+        if (_dupenv_s(&base, &len, "LOCALAPPDATA") == 0 && base != nullptr) dir = base;
+        free(base);
+        return dir + "\\TheiaMCR\\log";
 #else
         const char* home = std::getenv("HOME");
         return std::string(home ? home : ".") + "/.local/share/TheiaMCR/log";
@@ -46,9 +73,12 @@ namespace {
         sinks.push_back(consoleSink);
 
         // File sink (only when logFiles=true)
+        // The log file path includes the user name so it is only logged at DEBUG (also in error messages).
+        std::string logDir;
+        std::string fileError, fileErrorDetail;
         if (logFiles) {
             try {
-                std::string logDir = getLogDir();
+                logDir = getLogDir();
                 std::filesystem::create_directories(logDir);
                 std::string logPath = logDir +
 #ifdef _WIN32
@@ -61,15 +91,97 @@ namespace {
                 g_fileSink->set_level(level);
                 g_fileSink->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%l] TheiaMCR: %v");
                 sinks.push_back(g_fileSink);
+            } catch (const std::filesystem::filesystem_error& e) {
+                fileError = e.code().message();     // OS error text without the path
+                fileErrorDetail = e.what();
+                g_fileSink.reset();
             } catch (const std::exception& e) {
-                std::cerr << "TheiaMCR: Could not create log file: " << e.what() << "\n";
+                fileError = "the log file could not be opened";
+                fileErrorDetail = e.what();
+                g_fileSink.reset();
             }
         }
 
         g_logger = std::make_shared<spdlog::logger>("TheiaMCR", sinks.begin(), sinks.end());
         g_logger->set_level(level);
         g_logger->flush_on(spdlog::level::warn);
-        spdlog::register_logger(g_logger);
+        try {
+            spdlog::register_logger(g_logger);
+        } catch (const spdlog::spdlog_ex&) {
+            // the calling program already registered a logger named "TheiaMCR"; keep using ours unregistered
+        }
+
+        if (!fileError.empty()) {
+            g_logger->error("Failed to set up file logging ({})", fileError);
+            g_logger->debug("File logging error: {}", fileErrorDetail);
+        } else if (g_fileSink) {
+            g_logger->debug("Log file path {}", logDir);
+        }
+    }
+
+    // Check an input parameter from the calling program before it is used to build a board command.
+    bool checkRange(const char* name, int value, int minValue, int maxValue) {
+        if (value < minValue || value > maxValue) {
+            MCR_LOG_WARN("{} ({}) is outside range {}~{}", name, value, minValue, maxValue);
+            return false;
+        }
+        return true;
+    }
+
+    // Speed range for the motor (false if the motor speed can't be set)
+    bool speedRange(uint8_t motorID, int& minSpeed, int& maxSpeed) {
+        if (motorID == MCR_FOCUS_MOTOR_ID || motorID == MCR_ZOOM_MOTOR_ID) {
+            minSpeed = TheiaMCR::MCR_FZ_MIN_SPEED;
+            maxSpeed = TheiaMCR::MCR_FZ_MAX_SPEED;
+            return true;
+        }
+        if (motorID == MCR_IRIS_MOTOR_ID) {
+            minSpeed = TheiaMCR::MCR_IRIS_MIN_SPEED;
+            maxSpeed = TheiaMCR::MCR_IRIS_MAX_SPEED;
+            return true;
+        }
+        return false;
+    }
+
+    // focusInit / zoomInit / irisInit parameter checks
+    bool checkMotorInit(const char* motorName, uint8_t motorID, int steps, int pi, int accel, int homingSpeed) {
+        std::string n(motorName);
+        bool ok = checkRange((n + " steps").c_str(), steps, 0, TheiaMCR::MCR_MAX_COMMAND_VALUE);
+        ok = checkRange((n + " pi").c_str(), pi, 0, std::max(steps, 0)) && ok;
+        ok = checkRange((n + " accel").c_str(), accel, 0, TheiaMCR::MCR_MAX_COMMAND_VALUE) && ok;
+        if (homingSpeed != -1) {
+            int lo = 0, hi = 0;
+            speedRange(motorID, lo, hi);
+            ok = checkRange((n + " homingSpeed").c_str(), homingSpeed, lo, hi) && ok;
+        }
+        return ok;
+    }
+
+    std::vector<uint8_t> moveCommand(uint8_t cmdByte, uint8_t motorID, int steps, int speed) {
+        return {
+            cmdByte, motorID,
+            static_cast<uint8_t>((steps >> 8) & 0xFF), static_cast<uint8_t>(steps & 0xFF),
+            1,
+            static_cast<uint8_t>((speed >> 8) & 0xFF), static_cast<uint8_t>(speed & 0xFF),
+            0x0D
+        };
+    }
+
+    // Caller-supplied text (the serial port name) is shortened in log messages so a very long value can't fill the log.
+    std::string logText(const std::string& text) {
+        constexpr size_t MAX_LOG_TEXT = 64;
+        if (text.size() <= MAX_LOG_TEXT) return text;
+        return text.substr(0, MAX_LOG_TEXT) + "... (" + std::to_string(text.size()) + " characters)";
+    }
+
+    const char* motorName(uint8_t motorID) {
+        switch (motorID) {
+            case MCR_FOCUS_MOTOR_ID: return "focus";
+            case MCR_ZOOM_MOTOR_ID:  return "zoom";
+            case MCR_IRIS_MOTOR_ID:  return "iris";
+            case MCR_IRC_MOTOR_ID:   return "IRC";
+            default:                 return "unknown";
+        }
     }
 } // anonymous namespace
 
@@ -85,24 +197,38 @@ Motor::Motor(MCRControl* parent, uint8_t id, int steps, int pi)
     PISide = ((steps - pi) < pi) ? 1 : -1;
 }
 
-bool Motor::moveAbs(int steps, int speed) {
-    if (!parent || !initialized) return false;
-    if (speed == 0) speed = currentSpeed;
-    if (speed == 0) speed = (motorID == 0x03) ? 100 : 1200;
-    MCR_LOG_DEBUG("moveAbs motor={:#04x} steps={} speed={}", motorID, steps, speed);
+// Resolve the speed for a move: 0 = current speed (or the default), otherwise it must be in the motor's range.
+bool Motor::checkMoveSpeed(int& speed, const char* function) const {
+    if (speed == 0) {
+        speed = (currentSpeed > 0) ? currentSpeed
+              : (motorID == MCR_IRIS_MOTOR_ID ? MCR_IRIS_DEFAULT_SPEED : MCR_FZ_DEFAULT_SPEED);
+        return true;
+    }
+    int lo = 0, hi = 0;
+    if (!speedRange(motorID, lo, hi)) return false;
+    return checkRange((std::string(function) + " speed").c_str(), speed, lo, hi);
+}
 
-    static const int MCR_HARDSTOP_TOLERANCE = 200;
+bool Motor::moveAbs(int steps, int speed) {
+    if (!parent || !initialized) {
+        MCR_LOG_WARN("moveAbs: {} motor is not initialized", motorName(motorID));
+        return false;
+    }
+    if (motorID == MCR_IRC_MOTOR_ID) {
+        MCR_LOG_WARN("moveAbs function not supported by motor {}", motorID);
+        return false;
+    }
+    if (!checkRange("moveAbs step", steps, 0, MCR_MAX_ABS_STEP)) return false;
+    if (!checkMoveSpeed(speed, "moveAbs")) return false;
+    MCR_LOG_DEBUG("moveAbs motor={:#04x} steps={} speed={}", motorID, steps, speed);
 
     uint8_t cmdByte = 0x73; // Built-in absolute move command
     int stepDist = std::abs(PIStep - steps);
 
-    if (motorID == 0x03) { // Iris
+    if (motorID == MCR_IRIS_MOTOR_ID) {
         // Iris has no home switch, so move home (0x66 max) first, then relative back
-        uint8_t homeCmd[8] = {0x66, motorID, static_cast<uint8_t>((maxSteps >> 8) & 0xFF), static_cast<uint8_t>(maxSteps & 0xFF), 1, static_cast<uint8_t>((speed >> 8) & 0xFF), static_cast<uint8_t>(speed & 0xFF), 0x0D};
-        std::vector<uint8_t> irisCmd(homeCmd, homeCmd + 8);
-        std::vector<uint8_t> irisResp;
-        // v.3.5.1 bug fix: check error propagation from sendCmd
-        if (!parent->sendCmd(irisCmd, irisResp, 1000)) {
+        std::vector<uint8_t> irisCmd = moveCommand(0x66, motorID, maxSteps, speed);
+        if (!parent->sendMoveCmd(irisCmd, 1000)) {
             MCR_LOG_WARN("moveAbs motor={:#04x} iris home command failed", motorID);
             return false;
         }
@@ -111,47 +237,29 @@ bool Motor::moveAbs(int steps, int speed) {
         stepDist = steps;
     }
 
-    std::vector<uint8_t> cmd(8);
-    cmd[0] = cmdByte;
-    cmd[1] = motorID;
-    cmd[2] = (stepDist >> 8) & 0xFF;
-    cmd[3] = stepDist & 0xFF;
-    cmd[4] = 1;
-    cmd[5] = (speed >> 8) & 0xFF;
-    cmd[6] = speed & 0xFF;
-    cmd[7] = 0x0D;
+    std::vector<uint8_t> cmd = moveCommand(cmdByte, motorID, stepDist, speed);
 
     // For focus/zoom: if current position is past the PI switch, move back first so 0x73 can seek PI.
     // This matches Python moveAbs pre-move logic when calling moveAbs directly (not via home()).
-    if (motorID != 0x03) {
+    if (motorID != MCR_IRIS_MOTOR_ID) {
         bool pastPI = (PISide == 1 && currentStep > PIStep) ||
                       (PISide == -1 && currentStep < PIStep);
         if (pastPI && steps <= PIStep) {
-            int awaySteps = std::abs(currentStep - PIStep) + MCR_HARDSTOP_TOLERANCE;
+            int awaySteps = std::min(std::abs(currentStep - PIStep) + MCR_HARDSTOP_TOLERANCE, MCR_MAX_COMMAND_VALUE);
             uint8_t backDir = (PISide == 1) ? 0x62 : 0x66;
-            std::vector<uint8_t> backCmd(8);
-            backCmd[0] = backDir;
-            backCmd[1] = motorID;
-            backCmd[2] = (awaySteps >> 8) & 0xFF;
-            backCmd[3] = awaySteps & 0xFF;
-            backCmd[4] = 1;
-            backCmd[5] = (speed >> 8) & 0xFF;
-            backCmd[6] = speed & 0xFF;
-            backCmd[7] = 0x0D;
-            std::vector<uint8_t> backResp;
+            std::vector<uint8_t> backCmd = moveCommand(backDir, motorID, awaySteps, speed);
             int backWait = static_cast<int>((awaySteps / static_cast<double>(speed)) * 1000 * 1.15) + 500;
             MCR_LOG_DEBUG("moveAbs motor={:#04x} backing away {} steps before homing", motorID, awaySteps);
-            // v.3.5.1 bug fix: check error propagation from sendCmd
-            if (!parent->sendCmd(backCmd, backResp, backWait)) {
-                MCR_LOG_WARN("moveAbs motor={:#04x} backing away command failed", motorID);
+            if (!parent->sendMoveCmd(backCmd, backWait)) {
+                MCR_LOG_ERROR("moveAbs motor={:#04x} PI right-siding error (backing away failed)", motorID);
+                return false;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
         }
     }
 
-    std::vector<uint8_t> resp;
     int waitTimeMs = static_cast<int>(((stepDist + maxSteps) / static_cast<double>(speed)) * 1000 * 1.30);
-    bool success = parent->sendCmd(cmd, resp, waitTimeMs);
+    bool success = parent->sendMoveCmd(cmd, waitTimeMs);
     if (success) {
         currentStep = steps;
         MCR_LOG_DEBUG("moveAbs motor={:#04x} arrived at step={}", motorID, currentStep);
@@ -162,63 +270,59 @@ bool Motor::moveAbs(int steps, int speed) {
 }
 
 bool Motor::moveRel(int steps, int speed, bool correctForBL) {
-    if (!parent || !initialized || steps == 0) return false;
-    if (speed == 0) speed = currentSpeed;
-    if (speed == 0) speed = (motorID == 0x03) ? 100 : 1200;
+    if (!parent || !initialized) {
+        MCR_LOG_WARN("moveRel: {} motor is not initialized", motorName(motorID));
+        return false;
+    }
+    if (motorID == MCR_IRC_MOTOR_ID) {
+        MCR_LOG_WARN("moveRel function not supported by motor {}", motorID);
+        return false;
+    }
+    if (!checkRange("moveRel steps", steps, -MCR_MAX_REL_STEPS, MCR_MAX_REL_STEPS)) return false;
+    if (!checkMoveSpeed(speed, "moveRel")) return false;
+    if (steps == 0) {
+        MCR_LOG_DEBUG("moveRel motor={:#04x} 0 steps, no move", motorID);
+        return true;
+    }
     MCR_LOG_DEBUG("moveRel motor={:#04x} steps={} speed={} BL={}", motorID, steps, speed, correctForBL);
-
-    static const int MCR_BACKLASH_OVERSHOOT = 60;
 
     uint8_t cmdByte;
     int absSteps = std::abs(steps);
 
-    if (motorID == 0x03) { // Iris
+    if (motorID == MCR_IRIS_MOTOR_ID) {
         cmdByte = (steps >= 0) ? 0x62 : 0x66;
     } else {
         cmdByte = (steps >= 0) ? 0x66 : 0x62;
     }
 
-    std::vector<uint8_t> cmd(8);
-    cmd[0] = cmdByte;
-    cmd[1] = motorID;
-    cmd[2] = (absSteps >> 8) & 0xFF;
-    cmd[3] = absSteps & 0xFF;
-    cmd[4] = 1;
-    cmd[5] = (speed >> 8) & 0xFF;
-    cmd[6] = speed & 0xFF;
-    cmd[7] = 0x0D;
-
-    std::vector<uint8_t> resp;
+    std::vector<uint8_t> cmd = moveCommand(cmdByte, motorID, absSteps, speed);
     int waitTimeMs = static_cast<int>((absSteps / static_cast<double>(speed)) * 1000 * 1.15);
 
     // Backlash correction: if moving towards PI, overshoot then move back
     bool movingTowardPI = (steps * PISide > 0);
-    if (correctForBL && movingTowardPI && motorID != 0x03) {
+    if (correctForBL && movingTowardPI && motorID != MCR_IRIS_MOTOR_ID) {
         int limitPos = respectLimits ? PIStep : (PISide == 1 ? maxSteps : 0);
         int blCorrection = std::max(0, std::min(MCR_BACKLASH_OVERSHOOT,
             std::abs(limitPos - (currentStep + steps))));
 
-        // Overshoot move
+        // Overshoot move (absSteps <= 10000 so the overshoot still fits in 2 bytes)
         int overshootSteps = absSteps + blCorrection;
-        cmd[2] = (overshootSteps >> 8) & 0xFF;
-        cmd[3] = overshootSteps & 0xFF;
+        cmd = moveCommand(cmdByte, motorID, overshootSteps, speed);
         int overshootWait = static_cast<int>((overshootSteps / static_cast<double>(speed)) * 1000 * 1.15);
-        bool success = parent->sendCmd(cmd, resp, overshootWait);
+        bool success = parent->sendMoveCmd(cmd, overshootWait);
         if (success && blCorrection > 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             // Move back by blCorrection
             uint8_t backCmd = (cmdByte == 0x66) ? 0x62 : 0x66;
-            cmd[0] = backCmd;
-            cmd[2] = (blCorrection >> 8) & 0xFF;
-            cmd[3] = blCorrection & 0xFF;
+            cmd = moveCommand(backCmd, motorID, blCorrection, speed);
             int backWait = static_cast<int>((blCorrection / static_cast<double>(speed)) * 1000 * 1.15);
-            success = parent->sendCmd(cmd, resp, backWait);
+            success = parent->sendMoveCmd(cmd, backWait);
         }
         if (success) currentStep += steps;
         return success;
     }
 
-    bool success = parent->sendCmd(cmd, resp, waitTimeMs);
+    bool success = parent->sendMoveCmd(cmd, waitTimeMs);
     if (success) {
         currentStep += steps;
     }
@@ -226,14 +330,19 @@ bool Motor::moveRel(int steps, int speed, bool correctForBL) {
 }
 
 bool Motor::home() {
-    if (!parent || !initialized) return false;
-    if (motorID == 0x03) { // Iris uses moveAbs directly
-        int speed = 100;
-        return moveAbs(0, speed);
+    if (!parent || !initialized) {
+        MCR_LOG_WARN("home: {} motor is not initialized", motorName(motorID));
+        return false;
+    }
+    if (motorID == MCR_IRC_MOTOR_ID) {
+        MCR_LOG_WARN("home function not supported by motor {}", motorID);
+        return false;
+    }
+    if (motorID == MCR_IRIS_MOTOR_ID) { // Iris uses moveAbs directly
+        return moveAbs(0, MCR_IRIS_DEFAULT_SPEED);
     }
 
-    static const int MCR_HARDSTOP_TOLERANCE = 200;
-    int speed = (homingSpeed > 0) ? homingSpeed : (currentSpeed > 0 ? currentSpeed : 1200);
+    int speed = (homingSpeed > 0) ? homingSpeed : (currentSpeed > 0 ? currentSpeed : MCR_FZ_DEFAULT_SPEED);
 
     // Re-enable limit switch if currently disabled — 0x73 requires the PI switch to be active
     bool restoreLimits = false;
@@ -245,41 +354,24 @@ bool Motor::home() {
 
     // If motor is past the PI position, back away first so 0x73 can seek PI from the correct side
     if ((PISide == 1 && currentStep > PIStep) || (PISide == -1 && currentStep < PIStep)) {
-        int awaySteps = std::abs(currentStep - PIStep) + MCR_HARDSTOP_TOLERANCE;
+        int awaySteps = std::min(std::abs(currentStep - PIStep) + MCR_HARDSTOP_TOLERANCE, MCR_MAX_COMMAND_VALUE);
         uint8_t backDir = (PISide == 1) ? 0x62 : 0x66;
-        std::vector<uint8_t> backCmd(8);
-        backCmd[0] = backDir;
-        backCmd[1] = motorID;
-        backCmd[2] = (awaySteps >> 8) & 0xFF;
-        backCmd[3] = awaySteps & 0xFF;
-        backCmd[4] = 1;
-        backCmd[5] = (speed >> 8) & 0xFF;
-        backCmd[6] = speed & 0xFF;
-        backCmd[7] = 0x0D;
-        std::vector<uint8_t> backResp;
+        std::vector<uint8_t> backCmd = moveCommand(backDir, motorID, awaySteps, speed);
         int backWait = static_cast<int>((awaySteps / static_cast<double>(speed)) * 1000 * 1.15) + 500;
         MCR_LOG_DEBUG("home motor={:#04x} backing {} steps before seek", motorID, awaySteps);
-        // v.3.5.1 bug fix: check error propagation from sendCmd
-        if (!parent->sendCmd(backCmd, backResp, backWait)) {
-            MCR_LOG_WARN("home motor={:#04x} backing away command failed", motorID);
+        if (!parent->sendMoveCmd(backCmd, backWait)) {
+            MCR_LOG_ERROR("home motor={:#04x} PI right-siding error (backing away failed)", motorID);
+            if (restoreLimits) setRespectLimits(false);
+            return false;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
 
     // Issue 0x73 with stepDist=0 — motor seeks PI switch and stops
-    std::vector<uint8_t> cmd(8);
-    cmd[0] = 0x73;
-    cmd[1] = motorID;
-    cmd[2] = 0; cmd[3] = 0; // stepDist = 0 (stop at PI)
-    cmd[4] = 1;
-    cmd[5] = (speed >> 8) & 0xFF;
-    cmd[6] = speed & 0xFF;
-    cmd[7] = 0x0D;
-
-    std::vector<uint8_t> resp;
+    std::vector<uint8_t> cmd = moveCommand(0x73, motorID, 0, speed);
     int waitTimeMs = static_cast<int>((maxSteps / static_cast<double>(speed)) * 1000 * 1.30) + 500;
     MCR_LOG_DEBUG("home motor={:#04x} seeking PI", motorID);
-    bool success = parent->sendCmd(cmd, resp, waitTimeMs);
+    bool success = parent->sendMoveCmd(cmd, waitTimeMs);
 
     if (success) {
         currentStep = PIStep;
@@ -297,50 +389,52 @@ bool Motor::home() {
 }
 
 int Motor::setMotorSpeed(int speed) {
-    if (motorID == 0x01 || motorID == 0x02) {
-        if (speed < 100 || speed > 1500) {
-            MCR_LOG_WARN("setMotorSpeed: speed {} out of range 100-1500 for motor {:#04x}", speed, motorID);
-            return -1;
-        }
-    } else if (motorID == 0x03) {
-        if (speed < 10 || speed > 200) {
-            MCR_LOG_WARN("setMotorSpeed: speed {} out of range 10-200 for iris", speed);
-            return -1;
-        }
+    int lo = 0, hi = 0;
+    if (!speedRange(motorID, lo, hi)) {
+        MCR_LOG_WARN("setMotorSpeed function not supported by motor {}", motorID);
+        return -1;
     }
+    if (!checkRange("setMotorSpeed speed", speed, lo, hi)) return -1;
     currentSpeed = speed;
     MCR_LOG_DEBUG("setMotorSpeed motor={:#04x} speed={}", motorID, currentSpeed);
     return 0;
 }
 
 int Motor::setHomingSpeed(int speed) {
-    if (motorID == 0x01 || motorID == 0x02) {
-        if (speed < 100 || speed > 1500) {
-            MCR_LOG_WARN("setHomingSpeed: speed {} out of range 100-1500 for motor {:#04x}", speed, motorID);
-            return -1;
-        }
-    } else if (motorID == 0x03) {
-        if (speed < 10 || speed > 200) {
-            MCR_LOG_WARN("setHomingSpeed: speed {} out of range 10-200 for iris", speed);
-            return -1;
-        }
+    int lo = 0, hi = 0;
+    if (!speedRange(motorID, lo, hi)) {
+        MCR_LOG_WARN("setHomingSpeed function not supported by motor {}", motorID);
+        return -1;
     }
+    if (!checkRange("setHomingSpeed speed", speed, lo, hi)) return -1;
     homingSpeed = speed;
     MCR_LOG_DEBUG("setHomingSpeed motor={:#04x} speed={}", motorID, homingSpeed);
     return 0;
 }
 
 bool Motor::setRespectLimits(bool state) {
+    if (!parent || (motorID != MCR_FOCUS_MOTOR_ID && motorID != MCR_ZOOM_MOTOR_ID)) {
+        MCR_LOG_INFO("No PI for this motor");
+        return false;   // focus/zoom only; respectLimits is not changed
+    }
+    if (!initialized) {
+        MCR_LOG_WARN("setRespectLimits: {} motor is not initialized", motorName(motorID));
+        return false;
+    }
     respectLimits = state;
-    if (!parent || (motorID != 0x01 && motorID != 0x02)) return false; // focus/zoom only
+    MCR_LOG_INFO("PI limit for {} set to {}", motorName(motorID), state);
 
     // Read current motor config from board
     std::vector<uint8_t> getCmd = {0x67, motorID, 0x0D};
     std::vector<uint8_t> res;
-    if (!parent->sendCmd(getCmd, res, 100) || res.size() < 11) return false;
+    if (!parent->sendCmd(getCmd, res, 100, MOTOR_SETUP_REPLY_LENGTH)) return false;
+    if (res.size() != MOTOR_SETUP_REPLY_LENGTH || res[0] != 0x67 || res[1] != motorID || res.back() != 0x0D) {
+        MCR_LOG_WARN("setRespectLimits: unexpected motor setup reply ({} bytes)", res.size());
+        return false;
+    }
 
     // Build write command from the read response, modifying only the stop bits
-    std::vector<uint8_t> setCmd(res.begin(), res.begin() + 12);
+    std::vector<uint8_t> setCmd(res);
     setCmd[0] = 0x63;
     setCmd[3] = 0;
     setCmd[4] = 0;
@@ -357,23 +451,20 @@ bool Motor::setRespectLimits(bool state) {
 }
 
 int Motor::state(int newState) {
-    if (!parent || motorID != 0x04) return 0; // IRC only
-    int switchTime = 50;   // MCR_IRC_SWITCH_TIME (ms) - matches Python
-    int speed = 1000;      // MCR_IRC_DEFAULT_SPEED (pps) - matches Python
-    int steps = (newState == 1) ? -switchTime : switchTime;
-    std::vector<uint8_t> cmd(8);
+    if (!parent || motorID != MCR_IRC_MOTOR_ID) {
+        MCR_LOG_WARN("state function not supported by motor {}", motorID);
+        return 0;
+    }
+    if (!initialized) {
+        MCR_LOG_WARN("state: IRC is not initialized");
+        return 0;
+    }
+    if (!checkRange("IRC state", newState, 1, 2)) return 0;
+
+    int steps = (newState == 1) ? -MCR_IRC_SWITCH_TIME : MCR_IRC_SWITCH_TIME;
     uint8_t cmdByte = (steps >= 0) ? 0x66 : 0x62;
-    int absSteps = std::abs(steps);
-    cmd[0] = cmdByte;
-    cmd[1] = motorID;
-    cmd[2] = (absSteps >> 8) & 0xFF;
-    cmd[3] = absSteps & 0xFF;
-    cmd[4] = 1;
-    cmd[5] = (speed >> 8) & 0xFF;
-    cmd[6] = speed & 0xFF;
-    cmd[7] = 0x0D;
-    std::vector<uint8_t> resp;
-    if (!parent->sendCmd(cmd, resp, 500)) return 0;
+    std::vector<uint8_t> cmd = moveCommand(cmdByte, motorID, std::abs(steps), MCR_IRC_DEFAULT_SPEED);
+    if (!parent->sendMoveCmd(cmd, 500)) return 0;
     return newState;
 }
 
@@ -383,8 +474,11 @@ std::tuple<bool, int, bool, bool, int, int, int, int> Motor::readMotorSetup() {
 
     std::vector<uint8_t> cmd = {0x67, motorID, 0x0D};
     std::vector<uint8_t> resp;
-    if (!parent->sendCmd(cmd, resp, 100)) return err;
-    if (resp.size() < 11 || resp[1] == 0xFF) return err;
+    if (!parent->sendCmd(cmd, resp, 100, MOTOR_SETUP_REPLY_LENGTH)) return err;
+    if (resp.size() != MOTOR_SETUP_REPLY_LENGTH || resp[0] != 0x67 || resp[1] == 0xFF || resp.back() != 0x0D) {
+        MCR_LOG_WARN("readMotorSetup: unexpected reply ({} bytes)", resp.size());
+        return err;
+    }
 
     int motorType       = resp[2];
     bool useWideFarStop = resp[3] != 0;
@@ -397,9 +491,17 @@ std::tuple<bool, int, bool, bool, int, int, int, int> Motor::readMotorSetup() {
 }
 
 bool Motor::writeMotorSetup(bool useWideFarStop, bool useTeleNearStop, int maxStepsVal, int minSpeedVal, int maxSpeedVal) {
-    if (!parent) return false;
+    if (!parent || !initialized) {
+        MCR_LOG_WARN("writeMotorSetup: {} motor is not initialized", motorName(motorID));
+        return false;
+    }
+    // check the inputs before they are written to the board EEPROM
+    bool ok = checkRange("maxSteps", maxStepsVal, 1, MCR_MAX_COMMAND_VALUE);
+    ok = checkRange("minSpeed", minSpeedVal, 1, MCR_MAX_COMMAND_VALUE) && ok;
+    ok = checkRange("maxSpeed", maxSpeedVal, 1, MCR_MAX_COMMAND_VALUE) && ok;
+    if (!ok) return false;
 
-    uint8_t motorType = (motorID == 0x04) ? 0x01 : 0x00; // IRC is DC motor
+    uint8_t motorType = (motorID == MCR_IRC_MOTOR_ID) ? 0x01 : 0x00; // IRC is DC motor
     std::vector<uint8_t> cmd = {
         0x63,
         motorID,
@@ -422,12 +524,24 @@ bool Motor::writeMotorSetup(bool useWideFarStop, bool useTeleNearStop, int maxSt
 
 // MCRControl implementation
 MCRControl::MCRControl(const std::string& portName, bool logFiles, bool moduleDebugLevel, bool communicationDebugLevel)
-    : serialPortName(portName), focus(this, 0x01), zoom(this, 0x02), iris(this, 0x03), IRC(this, 0x04) {
+    : MCRControl(std::make_unique<SimpleSerial>(), portName, logFiles, moduleDebugLevel, communicationDebugLevel) {}
 
-    // Initialize logger if not already done
-    if (!g_logger) {
+MCRControl::MCRControl(std::unique_ptr<ISerialPort> serialPort, const std::string& portName,
+                       bool logFiles, bool moduleDebugLevel, bool communicationDebugLevel)
+    : serialPortName(portName), port(std::move(serialPort)),
+      focus(this, MCR_FOCUS_MOTOR_ID), zoom(this, MCR_ZOOM_MOTOR_ID),
+      iris(this, MCR_IRIS_MOTOR_ID), IRC(this, MCR_IRC_MOTOR_ID) {
+    connect(logFiles, moduleDebugLevel, communicationDebugLevel);
+}
+
+void MCRControl::connect(bool logFiles, bool moduleDebugLevel, bool communicationDebugLevel) {
+    // Initialize the shared logger once (std::call_once: safe when instances are created on different threads)
+    bool created = false;
+    std::call_once(g_loggerOnce, [&] {
         initLogger(logFiles, moduleDebugLevel, communicationDebugLevel);
-    } else {
+        created = true;
+    });
+    if (!created && g_logger) {
         // Re-apply level if parameters differ from default
         spdlog::level::level_enum level = spdlog::level::info;
         if (communicationDebugLevel) level = spdlog::level::trace;
@@ -436,19 +550,33 @@ MCRControl::MCRControl(const std::string& portName, bool logFiles, bool moduleDe
     }
 
     MCR_LOG_INFO("TheiaMCR module version {}", MCR_REVISION);
-    MCR_LOG_INFO("Opening serial port: {}", portName);
-    if (serial.open(portName)) {
-        boardInitialized = true;
-        // Send test command to verify board is responsive (mirrors Python __init__ behaviour)
-        std::string fw = readFWRevision();
-        if (fw.empty()) {
-            MCR_LOG_ERROR("No response from board on {} — check connection and power", portName);
-            boardInitialized = false;
-        } else {
-            MCR_LOG_INFO("Board connected on {} | FW revision: {}", portName, fw);
-        }
+    if (!port) {
+        MCR_LOG_ERROR("No serial port for {}", logText(serialPortName));
+        return;
+    }
+    if (!port->open(serialPortName)) {
+        MCR_LOG_ERROR("Failed to open serial port {} ({})", logText(serialPortName), port->lastError());
+        return;
+    }
+    MCR_LOG_INFO("Serial port {} opened", logText(serialPortName));
+
+    // Send test command to verify an MCR board is connected (mirrors Python __init__ behaviour)
+    boardInitialized = true;    // needed by sendCmd
+    std::vector<uint8_t> resp;
+    if (!readFWReply(resp)) {
+        MCR_LOG_ERROR("No MCR board reply on {} — check the connection, power, and port", logText(serialPortName));
+        boardInitialized = false;
+    } else if (resp[1] < MCR_MIN_FW_MAJOR) {
+        MCR_LOG_ERROR("Board firmware {:X}.x is not supported (requires {}.x or later)", resp[1], MCR_MIN_FW_MAJOR);
+        boardInitialized = false;
     } else {
-        MCR_LOG_ERROR("Failed to open serial port: {}", portName);
+        MCR_LOG_INFO("Board connected on {} | FW revision: {}", logText(serialPortName), readFWRevision());
+    }
+
+    if (!boardInitialized) {
+        // release the port (and its lock) so it can be used again
+        port->close();
+        MCR_LOG_INFO("Serial port {} closed", logText(serialPortName));
     }
 }
 
@@ -457,25 +585,19 @@ MCRControl::~MCRControl() {
 }
 
 void MCRControl::close() {
-    MCR_LOG_INFO("Closing board connection on {}", serialPortName);
-    
-    // v.3.5.1 bug fix: properly release all resources
+    // properly release all resources (the port is closed even if board initialization failed)
+    if (port && port->isOpen()) {
+        port->close();
+        MCR_LOG_INFO("Serial port {} closed", logText(serialPortName));
+    }
+
     if (boardInitialized) {
-        // Flush and close serial port
-        serial.close();
-        
         // Reset motor objects to non-initialized state
         focus = Motor();
         zoom = Motor();
         iris = Motor();
         IRC = Motor();
-        
         boardInitialized = false;
-        
-#ifdef _WIN32
-        // Give Windows time to fully release the COM port handle
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-#endif
     }
 }
 
@@ -512,11 +634,15 @@ void MCRControl::setLogLevel(int level) {
 }
 
 bool MCRControl::focusInit(int steps, int pi, bool move, int accel, int homingSpeed) {
-    if (!boardInitialized) return false;
+    if (!boardInitialized) {
+        MCR_LOG_WARN("focusInit can't be called because board isn't initialized");
+        return false;
+    }
+    if (!checkMotorInit("focus", MCR_FOCUS_MOTOR_ID, steps, pi, accel, homingSpeed)) return false;
     MCR_LOG_INFO("Focus init: maxSteps={}, PIStep={}", steps, pi);
-    focus = Motor(this, 0x01, steps, pi);
-    focus.currentSpeed = 1200;
-    focus.homingSpeed  = (homingSpeed >= 100 && homingSpeed <= 1500) ? homingSpeed : 1200;
+    focus = Motor(this, MCR_FOCUS_MOTOR_ID, steps, pi);
+    focus.currentSpeed = MCR_FZ_DEFAULT_SPEED;
+    focus.homingSpeed  = (homingSpeed == -1) ? MCR_FZ_DEFAULT_SPEED : homingSpeed;
     if (move) {
         MCR_LOG_DEBUG("Focus homing to PI position {}", pi);
         return focus.home();
@@ -525,11 +651,15 @@ bool MCRControl::focusInit(int steps, int pi, bool move, int accel, int homingSp
 }
 
 bool MCRControl::zoomInit(int steps, int pi, bool move, int accel, int homingSpeed) {
-    if (!boardInitialized) return false;
+    if (!boardInitialized) {
+        MCR_LOG_WARN("zoomInit can't be called because board isn't initialized");
+        return false;
+    }
+    if (!checkMotorInit("zoom", MCR_ZOOM_MOTOR_ID, steps, pi, accel, homingSpeed)) return false;
     MCR_LOG_INFO("Zoom init: maxSteps={}, PIStep={}", steps, pi);
-    zoom = Motor(this, 0x02, steps, pi);
-    zoom.currentSpeed = 1200;
-    zoom.homingSpeed  = (homingSpeed >= 100 && homingSpeed <= 1500) ? homingSpeed : 1200;
+    zoom = Motor(this, MCR_ZOOM_MOTOR_ID, steps, pi);
+    zoom.currentSpeed = MCR_FZ_DEFAULT_SPEED;
+    zoom.homingSpeed  = (homingSpeed == -1) ? MCR_FZ_DEFAULT_SPEED : homingSpeed;
     if (move) {
         MCR_LOG_DEBUG("Zoom homing to PI position {}", pi);
         return zoom.home();
@@ -538,11 +668,15 @@ bool MCRControl::zoomInit(int steps, int pi, bool move, int accel, int homingSpe
 }
 
 bool MCRControl::irisInit(int steps, bool move, int homingSpeed) {
-    if (!boardInitialized) return false;
+    if (!boardInitialized) {
+        MCR_LOG_WARN("irisInit can't be called because board isn't initialized");
+        return false;
+    }
+    if (!checkMotorInit("iris", MCR_IRIS_MOTOR_ID, steps, 0, 0, homingSpeed)) return false;
     MCR_LOG_INFO("Iris init: maxSteps={}", steps);
-    iris = Motor(this, 0x03, steps, 0);
-    iris.currentSpeed = 100;
-    iris.homingSpeed  = (homingSpeed >= 10 && homingSpeed <= 200) ? homingSpeed : 100;
+    iris = Motor(this, MCR_IRIS_MOTOR_ID, steps, 0);
+    iris.currentSpeed = MCR_IRIS_DEFAULT_SPEED;
+    iris.homingSpeed  = (homingSpeed == -1) ? MCR_IRIS_DEFAULT_SPEED : homingSpeed;
     if (move) {
         MCR_LOG_DEBUG("Iris homing");
         return iris.home();
@@ -551,18 +685,22 @@ bool MCRControl::irisInit(int steps, bool move, int homingSpeed) {
 }
 
 bool MCRControl::IRCInit() {
-    if (!boardInitialized) return false;
+    if (!boardInitialized) {
+        MCR_LOG_WARN("IRCInit can't be called because board isn't initialized");
+        return false;
+    }
     MCR_LOG_INFO("IRC init");
-    IRC = Motor(this, 0x04, 1000, 0);
-    IRC.currentSpeed = 1000;  // MCR_IRC_DEFAULT_SPEED - matches Python
-    IRC.homingSpeed = 1000;   // MCR_IRC_DEFAULT_SPEED - matches Python
+    IRC = Motor(this, MCR_IRC_MOTOR_ID, 1000, 0);
+    IRC.currentSpeed = MCR_IRC_DEFAULT_SPEED;
+    IRC.homingSpeed = MCR_IRC_DEFAULT_SPEED;
     return true;
 }
 
-bool MCRControl::sendCmd(const std::vector<uint8_t>& cmd, std::vector<uint8_t>& response, int waitTimeMs) {
-    if (!boardInitialized) return false;
+bool MCRControl::sendCmd(const std::vector<uint8_t>& cmd, std::vector<uint8_t>& response, int waitTimeMs, size_t expectedLen) {
+    response.clear();
+    if (!boardInitialized || !port) return false;
 
-    // v.3.5.1 bug fix: check for 0-length command
+    // check for 0-length command
     if (cmd.empty()) {
         MCR_LOG_ERROR("Command string is empty");
         response = {0x74, 0x01, 0x0D};
@@ -576,13 +714,14 @@ bool MCRControl::sendCmd(const std::vector<uint8_t>& cmd, std::vector<uint8_t>& 
         MCR_LOG_TRACE("TX: {}", hex);
     }
 
-    // Clear any leftover data in serial rx buffer
+    // Clear any leftover data in serial rx buffer (bounded so a board that keeps sending can't hang here)
     std::vector<uint8_t> dummy;
-    while (serial.inWaiting() > 0) {
-        serial.read(dummy, 64, 5);
+    for (int i = 0; i < 64 && port->inWaiting() > 0; ++i) {
+        if (port->read(dummy, 64, 5) <= 0) break;
     }
 
-    if (serial.write(cmd) < 0) {
+    if (port->write(cmd) != static_cast<int>(cmd.size())) {
+        MCR_LOG_ERROR("Serial port {} write failed (connection lost)", logText(serialPortName));
         return false;
     }
 
@@ -596,19 +735,28 @@ bool MCRControl::sendCmd(const std::vector<uint8_t>& cmd, std::vector<uint8_t>& 
     // POLL_MS, which triggers the flush.  On real USB-CDC hardware the extra
     // cancel/re-issue overhead is negligible (<< 1 ms per cycle).
     //
-    response.clear();
+    // A reply ends at the 0x0D end byte, or after expectedLen bytes when the data bytes can include 0x0D.
+    static const size_t MAX_REPLY_LENGTH = 12;
+    const size_t replyLength = (expectedLen > 0) ? std::min(expectedLen, MAX_REPLY_LENGTH) : MAX_REPLY_LENGTH;
     static const int POLL_MS = 50;   // flush interval for com0com compatibility
     auto deadline = std::chrono::steady_clock::now()
-                    + std::chrono::milliseconds(waitTimeMs + 2000);
+                    + std::chrono::milliseconds(std::max(waitTimeMs, 0) + 2000);
 
-    while (response.size() < 12) {
+    while (response.size() < replyLength) {
         std::vector<uint8_t> byteBuffer;
         // After the first byte arrives use a generous inter-byte timeout so a
         // slow board doesn't split the packet across poll boundaries.
         int tmo = response.empty() ? POLL_MS : 200;
-        if (serial.read(byteBuffer, 1, tmo) > 0) {
+        int n = port->read(byteBuffer, 1, tmo);
+        if (n < 0) {
+            // port error (e.g. USB cable unplugged): stop now instead of polling a dead port until the deadline
+            MCR_LOG_ERROR("Serial port {} read failed (connection lost)", logText(serialPortName));
+            response.clear();
+            return false;
+        }
+        if (n > 0 && !byteBuffer.empty()) {
             response.push_back(byteBuffer[0]);
-            if (byteBuffer[0] == 0x0D) {
+            if (expectedLen == 0 && byteBuffer[0] == 0x0D) {
                 break; // Complete response received
             }
         } else if (!response.empty()) {
@@ -629,13 +777,49 @@ bool MCRControl::sendCmd(const std::vector<uint8_t>& cmd, std::vector<uint8_t>& 
     return !response.empty();
 }
 
-std::string MCRControl::readFWRevision() {
-    if (!boardInitialized) return "";
-    std::vector<uint8_t> cmd = {0x76, 0x0D};
+// Send a motor move command.  The board replies 0x74 0x00 0x0D when the move is done and 0x74 0x01 0x0D
+// when it failed.  Only the exact "move done" reply is a success, so a reply from another device or a
+// corrupted reply (e.g. 0x00 0x00 0x00) never updates the motor position.
+bool MCRControl::sendMoveCmd(const std::vector<uint8_t>& cmd, int waitTimeMs) {
+    static const std::vector<uint8_t> MOVE_DONE = {0x74, 0x00, 0x0D};
     std::vector<uint8_t> resp;
-    if (sendCmd(cmd, resp)) {
+    if (sendCmd(cmd, resp, waitTimeMs) && resp == MOVE_DONE) return true;
+
+    if (resp.empty()) {
+        MCR_LOG_ERROR("Motor {:#04x} move command failed (no reply from the board)", cmd.size() > 1 ? cmd[1] : 0);
+    } else {
+        std::string hex;
+        for (size_t i = 0; i < resp.size() && i < 12; ++i) { char buf[4]; snprintf(buf, sizeof(buf), "%02X ", resp[i]); hex += buf; }
+        MCR_LOG_ERROR("Motor {:#04x} move command failed (board reply {})", cmd.size() > 1 ? cmd[1] : 0, hex);
+    }
+    // check the board is still connected (the move is not repeated: the motor position is unknown after a failed move)
+    MCR_LOG_WARN("Rechecking MCR board communication...");
+    bool ok = checkBoardCommunication();
+    MCR_LOG_WARN("...Communication with MCR board {}", ok ? "OK" : "failed");
+    return false;
+}
+
+// Send the FW revision request and check the reply is from an MCR board: 7 bytes, 0x76 ... 0x0D
+bool MCRControl::readFWReply(std::vector<uint8_t>& resp) {
+    std::vector<uint8_t> cmd = {0x76, 0x0D};
+    if (!sendCmd(cmd, resp, 10, FW_REPLY_LENGTH)) return false;
+    if (resp.size() != FW_REPLY_LENGTH || resp[0] != 0x76 || resp.back() != 0x0D) {
+        MCR_LOG_WARN("Unexpected FW revision reply ({} bytes)", resp.size());
+        return false;
+    }
+    return true;
+}
+
+// Each part of the revision is a hex digit (ex. revision 5.10.1 is '5.A.1.0.0')
+std::string MCRControl::readFWRevision() {
+    if (!boardInitialized) {
+        MCR_LOG_WARN("readFWRevision can't be called because board isn't initialized");
+        return "";
+    }
+    std::vector<uint8_t> resp;
+    if (readFWReply(resp)) {
         std::string fw = "";
-        for (size_t i = 1; i < resp.size() - 1; ++i) {
+        for (size_t i = 1; i + 1 < resp.size(); ++i) {
             char hexStr[4];
             snprintf(hexStr, sizeof(hexStr), "%X", resp[i]);
             if (!fw.empty()) fw += ".";
@@ -644,23 +828,54 @@ std::string MCRControl::readFWRevision() {
         MCR_LOG_DEBUG("FW revision: {}", fw);
         return fw;
     }
-    MCR_LOG_WARN("readFWRevision: no response from board");
+    MCR_LOG_WARN("readFWRevision: no valid response from board");
     return "";
 }
 
 std::string MCRControl::readBoardSN() {
-    if (!boardInitialized) return "";
+    if (!boardInitialized) {
+        MCR_LOG_WARN("readBoardSN can't be called because board isn't initialized");
+        return "";
+    }
     std::vector<uint8_t> cmd = {0x79, 0x0D};
     std::vector<uint8_t> resp;
-    if (sendCmd(cmd, resp) && resp.size() >= 6) {
-        char snStr[32];
-        snprintf(snStr, sizeof(snStr), "%02X%02X-%02X%02X%02X",
-                 resp[1], resp[2], resp[resp.size() - 4], resp[resp.size() - 3], resp[resp.size() - 2]);
-        MCR_LOG_INFO("Board SN: {}", snStr);
-        return std::string(snStr);
+    if (sendCmd(cmd, resp, 10, SN_REPLY_LENGTH) && resp.size() == SN_REPLY_LENGTH &&
+        resp[0] == 0x79 && resp.back() == 0x0D) {
+        // Same format as the Python module: the reply bytes are hex digits read as decimal digits,
+        // bytes 1-2 give the 3 digit prefix (last digit dropped) and bytes 4-6 the 6 digit number (ex. '055-008095')
+        char prefix[8];
+        char number[8];
+        snprintf(prefix, sizeof(prefix), "%02x%02x", resp[1], resp[2]);
+        snprintf(number, sizeof(number), "%02x%02x%02x", resp[resp.size() - 4], resp[resp.size() - 3], resp[resp.size() - 2]);
+        std::string sn = std::string(prefix).substr(0, 3) + "-" + number;
+        MCR_LOG_INFO("Board serial number {}", sn);
+        return sn;
     }
-    MCR_LOG_WARN("readBoardSN: no response from board");
+    MCR_LOG_WARN("readBoardSN: no valid response from board");
     return "";
+}
+
+bool MCRControl::checkBoardCommunication() {
+    if (!boardInitialized || !port) return false;
+    std::vector<uint8_t> resp;
+    if (readFWReply(resp)) {
+        MCR_LOG_DEBUG("MCR communication verified");
+        return true;
+    }
+
+    // Attempt to reinitialize the serial port once
+    MCR_LOG_WARN("No board reply on {}, reopening the serial port", logText(serialPortName));
+    port->close();
+    if (!port->open(serialPortName)) {
+        MCR_LOG_ERROR("Failed to reopen serial port {} ({})", logText(serialPortName), port->lastError());
+        return false;
+    }
+    if (readFWReply(resp)) {
+        MCR_LOG_INFO("MCR communication restored on {}", logText(serialPortName));
+        return true;
+    }
+    MCR_LOG_ERROR("No board reply on {} after reopening the serial port", logText(serialPortName));
+    return false;
 }
 
 } // namespace TheiaMCR
