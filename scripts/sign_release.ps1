@@ -15,6 +15,13 @@
       6. Upload the signed zip and SHA256SUMS.txt, remove the unsigned zip, set the release notes from release-notes/vX.Y.Z.md (or history.txt).
       7. Publish the release (after a confirmation prompt) - this starts the CRA security evidence report workflow.
 
+    If a release for the tag was already published (for example created on the GitHub website, which also creates
+    the tag and starts the release workflow, so the packages end up in a second, draft release), the script signs
+    the draft's packages, uploads all packages and SHA256SUMS.txt to the published release, and deletes the draft
+    (after a confirmation prompt).  The published release keeps its notes and its CRA evidence files.
+
+    The releases are found by their ID (GitHub API), so two releases with the same tag are handled.
+
     Requirements: GitHub CLI (gh, logged in with access to the repository), Windows SDK signtool.exe,
     YubiKey minidriver with the EV certificate in the CurrentUser\My store.  You will be asked for the YubiKey PIN
     (and to touch the key if touch is required).
@@ -30,7 +37,7 @@
     RFC 3161 timestamp server of the certificate authority (Sectigo).
 
 .PARAMETER Publish
-    Publish without the confirmation prompt.
+    Publish (or, with an already published release, delete the draft) without the confirmation prompt.
 
 .PARAMETER WorkDir
     Folder for the downloaded and signed files (default: a new folder in %TEMP%).
@@ -89,22 +96,59 @@ if (-not $CertThumbprint) {
 }
 Write-Host "Certificate: $($cert.Subject.Split(',')[0])  issuer $($cert.Issuer.Split(',')[0])  expires $($cert.NotAfter.ToString('yyyy-MM-dd'))  thumbprint $($cert.Thumbprint)"
 
-# ---------------------------------------------------------------------------------------------- draft release
-Write-Step "Checking release $Tag"
-$releaseJson = & $gh release view $Tag --repo $Repo --json isDraft,assets,tagName
-if ($LASTEXITCODE -ne 0) { throw "Release $Tag not found in $Repo. Push the tag and wait for the release workflow to finish." }
-$release = $releaseJson | ConvertFrom-Json
-if (-not $release.isDraft) { throw "Release $Tag is already published. This script only finishes draft releases." }
-$assetNames = @($release.assets | ForEach-Object { $_.name })
-Write-Host "Assets: $($assetNames -join ', ')"
-if ($assetNames -notcontains $UnsignedZip) { throw "$UnsignedZip is not attached to the draft release." }
+# ---------------------------------------------------------------------------------------------- releases
+function Get-GitHubToken {
+    $token = (& $gh auth token).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $token) { throw 'No GitHub token: run "gh auth login".' }
+    return $token
+}
+
+function Remove-Asset([object]$Asset) {
+    Invoke-Checked $gh @('api', '-X', 'DELETE', "repos/$Repo/releases/assets/$($Asset.id)", '--silent')
+}
+
+function Send-Asset([object]$Release, [string]$Path) {
+    # upload a file to a release (by release ID); an asset with the same name is replaced
+    $name = [IO.Path]::GetFileName($Path)
+    $existing = @($Release.assets | Where-Object { $_.name -eq $name })
+    foreach ($a in $existing) { Remove-Asset $a }
+    $uri = "https://uploads.github.com/repos/$Repo/releases/$($Release.id)/assets?name=$([Uri]::EscapeDataString($name))"
+    $contentType = if ($name -like '*.zip') { 'application/zip' } else { 'text/plain' }
+    Invoke-RestMethod -Method Post -Uri $uri -InFile $Path -ContentType $contentType `
+        -Headers @{ Authorization = "Bearer $token"; Accept = 'application/vnd.github+json' } | Out-Null
+    Write-Host "  uploaded $name"
+}
+
+Write-Step "Checking releases for $Tag"
+$token = Get-GitHubToken
+$releasesText = (& $gh api "repos/$Repo/releases?per_page=100") -join "`n"
+if ($LASTEXITCODE -ne 0) { throw "Could not list the releases of $Repo." }
+# Windows PowerShell 5.1 returns a JSON array as one object: ForEach-Object enumerates it into separate releases
+$allReleases = @(($releasesText | ConvertFrom-Json) | ForEach-Object { $_ })
+$tagReleases = @($allReleases | Where-Object { $_.tag_name -eq $Tag })
+$draft = @($tagReleases | Where-Object { $_.draft -and ($_.assets.name -contains $UnsignedZip) }) | Select-Object -First 1
+$published = @($tagReleases | Where-Object { -not $_.draft }) | Select-Object -First 1
+if (-not $draft) {
+    if ($published -and ($published.assets.name -contains $SignedZip)) {
+        throw "Release $Tag is already published with the signed package. Nothing to do."
+    }
+    throw "No draft release for $Tag with $UnsignedZip in $Repo. Push the tag and wait for the release workflow to finish."
+}
+Write-Host "Draft release (id $($draft.id)): $(@($draft.assets.name) -join ', ')"
+if ($published) {
+    Write-Host "Published release (id $($published.id)): $(@($published.assets.name) -join ', ')"
+    Write-Host 'The packages will be added to the published release and the draft deleted.' -ForegroundColor Yellow
+}
 
 if (-not $WorkDir) { $WorkDir = Join-Path $env:TEMP "TheiaMCR_C-sign-$Version-$(Get-Date -Format yyyyMMdd-HHmmss)" }
 New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
 Write-Host "Work folder: $WorkDir"
 
-Write-Step 'Downloading packages'
-Invoke-Checked $gh @('release', 'download', $Tag, '--repo', $Repo, '--dir', $WorkDir, '--pattern', '*.zip', '--clobber')
+Write-Step 'Downloading packages from the draft release'
+foreach ($asset in @($draft.assets | Where-Object { $_.name -like '*.zip' })) {
+    Invoke-WebRequest -UseBasicParsing -Uri $asset.url -OutFile (Join-Path $WorkDir $asset.name) `
+        -Headers @{ Authorization = "Bearer $token"; Accept = 'application/octet-stream' }
+}
 $zips = Get-ChildItem $WorkDir -Filter '*.zip'
 $zips | ForEach-Object { Write-Host "  $($_.Name)" }
 
@@ -185,21 +229,42 @@ Report security issues as described in [SECURITY.md](https://github.com/$Repo/bl
 }
 [IO.File]::WriteAllText($notesPath, $notes, (New-Object Text.UTF8Encoding $false))
 
-# ---------------------------------------------------------------------------------------------- upload
-Write-Step 'Uploading signed package and checksums to the draft release'
-Invoke-Checked $gh @('release', 'upload', $Tag, $signedZipPath, $sumsPath, '--repo', $Repo, '--clobber')
-Invoke-Checked $gh @('release', 'delete-asset', $Tag, $UnsignedZip, '--repo', $Repo, '--yes')
-Invoke-Checked $gh @('release', 'edit', $Tag, '--repo', $Repo, '--notes-file', $notesPath)
+# ---------------------------------------------------------------------------------------------- upload and publish
+if ($published) {
+    Write-Step "Uploading the packages and checksums to the published release $Tag"
+    $otherZips = @($zips | Where-Object { $_.Name -ne $UnsignedZip } | ForEach-Object { $_.FullName })
+    foreach ($f in (@($signedZipPath) + $otherZips + @($sumsPath))) { Send-Asset $published $f }
+    if (-not $published.body) {
+        Invoke-Checked $gh @('api', '-X', 'PATCH', "repos/$Repo/releases/$($published.id)", '-F', "body=@$notesPath", '--silent')
+        Write-Host '  release notes set (the published release had none)'
+    }
+    Write-Step 'Delete the draft release'
+    if (-not $Publish) {
+        $answer = Read-Host "Delete the draft release $Tag (id $($draft.id))? Its packages are now in the published release (y/N)"
+        if ($answer -notmatch '^(y|yes)$') {
+            Write-Host "Draft kept. Delete it later on the GitHub releases page."
+            exit 0
+        }
+    }
+    Invoke-Checked $gh @('api', '-X', 'DELETE', "repos/$Repo/releases/$($draft.id)", '--silent')
+    Write-Host "`nRelease $Tag complete: https://github.com/$Repo/releases/tag/$Tag" -ForegroundColor Green
+    Write-Host "Files kept in $WorkDir"
+    exit 0
+}
 
-# ---------------------------------------------------------------------------------------------- publish
+Write-Step 'Uploading signed package and checksums to the draft release'
+foreach ($f in @($signedZipPath, $sumsPath)) { Send-Asset $draft $f }
+Remove-Asset (@($draft.assets | Where-Object { $_.name -eq $UnsignedZip })[0])
+Invoke-Checked $gh @('api', '-X', 'PATCH', "repos/$Repo/releases/$($draft.id)", '-F', "body=@$notesPath", '--silent')
+
 Write-Step 'Publish'
 if (-not $Publish) {
     $answer = Read-Host "Publish release $Tag now? This makes it public and starts the CRA evidence report workflow (y/N)"
     if ($answer -notmatch '^(y|yes)$') {
-        Write-Host "Not published. The signed draft is ready: gh release edit $Tag --repo $Repo --draft=false"
+        Write-Host "Not published. The signed draft is ready: publish it on the GitHub releases page."
         exit 0
     }
 }
-Invoke-Checked $gh @('release', 'edit', $Tag, '--repo', $Repo, '--draft=false', '--latest')
+Invoke-Checked $gh @('api', '-X', 'PATCH', "repos/$Repo/releases/$($draft.id)", '-F', 'draft=false', '-f', 'make_latest=true', '--silent')
 Write-Host "`nRelease $Tag published: https://github.com/$Repo/releases/tag/$Tag" -ForegroundColor Green
 Write-Host "Files kept in $WorkDir"

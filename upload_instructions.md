@@ -95,6 +95,12 @@ If a check fails, fix it on the branch and push again.
 
 ### Step A — Build a draft release on GitHub (tag push)
 
+> **Don't create the release on the GitHub website** ("Draft a new release" / "Publish release").  Publishing there
+> creates the tag, which starts the release workflow, so the built packages land in a second, draft release and the
+> published one has no packages.  The release is made only by pushing the tag (below) and running the signing
+> script (Step B), which publishes it.  If it happened anyway, run Step B: the script adds the signed packages to
+> the published release and deletes the draft.
+
 1. Update the version number (\<VERSION\>) in all four places:
    - `CMakeLists.txt` — `project(TheiaMCR_C VERSION <VERSION>)`
    - `include/TheiaMCR.h` — `MCR_REVISION`
@@ -126,6 +132,7 @@ If a check fails, fix it on the branch and push again.
    - repackages the Windows zip and writes `SHA256SUMS.txt`
    - uploads them, removes the unsigned zip, and sets the release notes from `release-notes/v<VERSION>.md`
    - asks before publishing the release
+   - if a release for the tag was already published, adds all packages and `SHA256SUMS.txt` to it instead, and asks before deleting the draft
 3. Publishing the release starts the **CRA Security Evidence Report** workflow, which attaches the evidence report and SBOM to the release.
 
 > If you answer "no" at the publish prompt, the signed draft stays ready. Publish it later with
