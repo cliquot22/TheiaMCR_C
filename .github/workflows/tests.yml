@@ -1,0 +1,42 @@
+# .github/workflows/tests.yml
+#
+# Builds the C++ library and runs the unit tests (mock MCR board, no hardware needed) on every pull request and
+# push to main, and on demand (Actions > Unit tests > Run workflow).
+# The job name `unit-tests` is the check to require in the `main protection` ruleset (CRA-CT-002 CT-05).
+# Same build and ctest steps as the Linux job in release.yml.
+# Actions are pinned to a commit; the version is in the comment.
+
+name: Unit tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: unit-tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake
+
+      - name: Configure CMake
+        run: cmake -B build -S . -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON
+
+      - name: Build library and tests
+        run: cmake --build build
+
+      - name: Run unit tests (mock MCR board)
+        run: ctest --test-dir build --output-on-failure
