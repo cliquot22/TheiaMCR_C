@@ -1,0 +1,139 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-12-15T00:00:00Z",
+    "authors": [
+      {
+        "name": "Theia Technologies LLC"
+      }
+    ],
+    "component": {
+      "type": "library",
+      "bom-ref": "TheiaMCR_C@3.5.2",
+      "name": "TheiaMCR_C",
+      "version": "3.5.2",
+      "supplier": {
+        "name": "Theia Technologies LLC"
+      },
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
+      "purl": "pkg:github/cliquot22/TheiaMCR_C@v3.5.2",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/cliquot22/TheiaMCR_C"
+        }
+      ]
+    },
+    "properties": [
+      {
+        "name": "cra:doc-id",
+        "value": "CRA-SBOM-003"
+      },
+      {
+        "name": "cra:basis",
+        "value": "Components bundled in include/ (spdlog and its bundled fmt) and first-party code; kept by hand in sbom/TheiaMCR_C.cdx.json; the release workflow checks the versions against include/ and sets the release version and timestamp"
+      },
+      {
+        "name": "cra:why-manual",
+        "value": "The GitHub dependency-graph SBOM (sbom.spdx.json) lists only GitHub Actions; it does not list the bundled spdlog and fmt"
+      }
+    ]
+  },
+  "components": [
+    {
+      "type": "library",
+      "bom-ref": "spdlog@1.17.0",
+      "name": "spdlog",
+      "version": "1.17.0",
+      "supplier": {
+        "name": "Gabi Melman"
+      },
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "purl": "pkg:github/gabime/spdlog@v1.17.0",
+      "cpe": "cpe:2.3:a:gabime:spdlog:1.17.0:*:*:*:*:*:*:*",
+      "description": "Header-only logging library, bundled in include/spdlog and compiled into the library. Network sinks (tcp, udp) are present in the headers but not used.",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/gabime/spdlog"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "fmt@12.1.0",
+      "name": "fmt",
+      "version": "12.1.0",
+      "supplier": {
+        "name": "Victor Zverovich"
+      },
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "purl": "pkg:github/fmtlib/fmt@12.1.0",
+      "cpe": "cpe:2.3:a:fmt:fmt:12.1.0:*:*:*:*:*:*:*",
+      "description": "Formatting library bundled inside spdlog (include/spdlog/fmt/bundled).",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/fmtlib/fmt"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "SimpleSerial",
+      "name": "SimpleSerial",
+      "version": "3.5.2",
+      "supplier": {
+        "name": "Theia Technologies LLC"
+      },
+      "scope": "required",
+      "description": "Serial port class written for this library (src/SimpleSerial.cpp); uses the Win32 API on Windows and POSIX termios on Linux. First-party code."
+    },
+    {
+      "type": "operating-system",
+      "bom-ref": "os-runtime",
+      "name": "Platform runtime",
+      "description": "Windows (MSVC runtime) and Linux (glibc, libstdc++) provided by the user's system; not bundled. Versions depend on the build and the host (to be completed from the release build logs)."
+    }
+  ],
+  "dependencies": [
+    {
+      "ref": "TheiaMCR_C@3.5.2",
+      "dependsOn": [
+        "spdlog@1.17.0",
+        "fmt@12.1.0",
+        "SimpleSerial",
+        "os-runtime"
+      ]
+    },
+    {
+      "ref": "spdlog@1.17.0",
+      "dependsOn": [
+        "fmt@12.1.0"
+      ]
+    }
+  ],
+  "vulnerabilities": []
+}

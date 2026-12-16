@@ -133,7 +133,7 @@ If a check fails, fix it on the branch and push again.
    - uploads them, removes the unsigned zip, and sets the release notes from `release-notes/v<VERSION>.md`
    - asks before publishing the release
    - if a release for the tag was already published, adds all packages and `SHA256SUMS.txt` to it instead, and asks before deleting the draft
-3. Publishing the release starts the **CRA Security Evidence Report** workflow, which attaches the evidence report and SBOM to the release.
+3. Publishing the release starts the **CRA Security Evidence Report** workflow, which attaches the evidence report, the GitHub SBOM (`sbom.spdx.json`) and the SBOM of the bundled components (`theiaMCR_C-v<VERSION>-sbom.cdx.json`, made from `sbom/TheiaMCR_C.cdx.json`) to the release. If you update the bundled spdlog or fmt, update `sbom/TheiaMCR_C.cdx.json` in the same pull request (the workflow shows a warning when it does not match `include/`).
 
 > If you answer "no" at the publish prompt, the signed draft stays ready. Publish it later with
 > `gh release edit v<VERSION> --repo cliquot22/TheiaMCR_C --draft=false`.
