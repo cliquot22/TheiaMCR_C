@@ -70,6 +70,55 @@ int MCR_ReadBoardSN(MCRControlHandle handle, char* buffer, int maxLen) {
     MCR_C_CATCH(0)
 }
 
+int MCR_FocusInit(MCRControlHandle handle, int steps, int pi, int move, int accel, int homingSpeed) {
+    if (!handle) return 0;
+    MCR_C_TRY
+    return static_cast<TheiaMCR::MCRControl*>(handle)->focusInit(steps, pi, move != 0, accel, homingSpeed) ? 1 : 0;
+    MCR_C_CATCH(0)
+}
+
+int MCR_ZoomInit(MCRControlHandle handle, int steps, int pi, int move, int accel, int homingSpeed) {
+    if (!handle) return 0;
+    MCR_C_TRY
+    return static_cast<TheiaMCR::MCRControl*>(handle)->zoomInit(steps, pi, move != 0, accel, homingSpeed) ? 1 : 0;
+    MCR_C_CATCH(0)
+}
+
+int MCR_IrisInit(MCRControlHandle handle, int steps, int move, int homingSpeed) {
+    if (!handle) return 0;
+    MCR_C_TRY
+    return static_cast<TheiaMCR::MCRControl*>(handle)->irisInit(steps, move != 0, homingSpeed) ? 1 : 0;
+    MCR_C_CATCH(0)
+}
+
+int MCR_IRCInit(MCRControlHandle handle) {
+    if (!handle) return 0;
+    MCR_C_TRY
+    return static_cast<TheiaMCR::MCRControl*>(handle)->IRCInit() ? 1 : 0;
+    MCR_C_CATCH(0)
+}
+
+int MCR_Focus_Home(MCRControlHandle handle) {
+    if (!handle) return 0;
+    MCR_C_TRY
+    return static_cast<TheiaMCR::MCRControl*>(handle)->focus.home() ? 1 : 0;
+    MCR_C_CATCH(0)
+}
+
+int MCR_Zoom_Home(MCRControlHandle handle) {
+    if (!handle) return 0;
+    MCR_C_TRY
+    return static_cast<TheiaMCR::MCRControl*>(handle)->zoom.home() ? 1 : 0;
+    MCR_C_CATCH(0)
+}
+
+int MCR_Iris_Home(MCRControlHandle handle) {
+    if (!handle) return 0;
+    MCR_C_TRY
+    return static_cast<TheiaMCR::MCRControl*>(handle)->iris.home() ? 1 : 0;
+    MCR_C_CATCH(0)
+}
+
 int MCR_Focus_MoveAbs(MCRControlHandle handle, int steps, int speed) {
     if (!handle) return 0;
     MCR_C_TRY

@@ -31,6 +31,18 @@ THEIAMCR_API int MCR_IsInitialized(MCRControlHandle handle);
 THEIAMCR_API int MCR_ReadFWRevision(MCRControlHandle handle, char* buffer, int maxLen);
 THEIAMCR_API int MCR_ReadBoardSN(MCRControlHandle handle, char* buffer, int maxLen);
 
+// Motor initialization (call before moving a motor).  Return 1 on success, 0 on error.
+// move: non-zero = move to the home position now.  accel: reserved, use 0.  homingSpeed: -1 = default speed (pps)
+THEIAMCR_API int MCR_FocusInit(MCRControlHandle handle, int steps, int pi, int move, int accel, int homingSpeed);
+THEIAMCR_API int MCR_ZoomInit(MCRControlHandle handle, int steps, int pi, int move, int accel, int homingSpeed);
+THEIAMCR_API int MCR_IrisInit(MCRControlHandle handle, int steps, int move, int homingSpeed);
+THEIAMCR_API int MCR_IRCInit(MCRControlHandle handle);
+
+// Move to the home position (focus/zoom: PI switch, iris: step 0).  Return 1 on success, 0 on error.
+THEIAMCR_API int MCR_Focus_Home(MCRControlHandle handle);
+THEIAMCR_API int MCR_Zoom_Home(MCRControlHandle handle);
+THEIAMCR_API int MCR_Iris_Home(MCRControlHandle handle);
+
 // Motor Functions
 THEIAMCR_API int MCR_Focus_MoveAbs(MCRControlHandle handle, int steps, int speed);
 THEIAMCR_API int MCR_Focus_MoveRel(MCRControlHandle handle, int steps, int speed);

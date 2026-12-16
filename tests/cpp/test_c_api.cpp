@@ -51,6 +51,13 @@ TEST("c_api", null_arguments) {
     CHECK_EQ(MCR_Zoom_GetCurrentStep(nullptr), 0);
     CHECK_EQ(MCR_Iris_GetCurrentStep(nullptr), 0);
     CHECK_EQ(MCR_IRC_SetState(nullptr, 1), 0);
+    CHECK_EQ(MCR_FocusInit(nullptr, 8390, 7959, 0, 0, -1), 0);
+    CHECK_EQ(MCR_ZoomInit(nullptr, 3227, 3119, 0, 0, -1), 0);
+    CHECK_EQ(MCR_IrisInit(nullptr, 75, 0, -1), 0);
+    CHECK_EQ(MCR_IRCInit(nullptr), 0);
+    CHECK_EQ(MCR_Focus_Home(nullptr), 0);
+    CHECK_EQ(MCR_Zoom_Home(nullptr), 0);
+    CHECK_EQ(MCR_Iris_Home(nullptr), 0);
     MCR_Destroy(nullptr);
     CHECK_EQ(std::string(buf), std::string("x"));       // buffer not touched
 }
@@ -143,6 +150,64 @@ TEST("c_api", moves_validated) {
     CHECK_EQ(MCR_Iris_MoveRel(c.h, 0, 0), 1);
 }
 
+TEST("c_api", motor_init_validated) {
+    // invalid init values: rejected, nothing written to the board, the motors stay uninitialized
+    CFixture c;
+    c.board->clear();                                          // FW check when the board was opened
+    for (int bad : {-1, 65536, INT_MIN, INT_MAX}) {
+        CHECK_EQ(MCR_FocusInit(c.h, bad, 0, 0, 0, -1), 0);
+        CHECK_EQ(MCR_ZoomInit(c.h, bad, 0, 0, 0, -1), 0);
+        CHECK_EQ(MCR_IrisInit(c.h, bad, 0, -1), 0);
+    }
+    CHECK_EQ(MCR_FocusInit(c.h, 8390, 8391, 0, 0, -1), 0);     // pi > steps
+    CHECK_EQ(MCR_ZoomInit(c.h, 3227, -1, 0, 0, -1), 0);
+    CHECK_EQ(MCR_FocusInit(c.h, 8390, 7959, 0, -1, -1), 0);    // accel
+    for (int bad : {0, 199, 2001, INT_MIN, INT_MAX})
+        CHECK_EQ(MCR_FocusInit(c.h, 8390, 7959, 0, 0, bad), 0);  // homingSpeed
+    CHECK_EQ(MCR_IrisInit(c.h, 75, 0, 201), 0);
+    CHECK(c.board->written.empty());
+    CHECK_EQ(MCR_Focus_Home(c.h), 0);                         // not initialized
+    CHECK_EQ(MCR_Focus_MoveAbs(c.h, 100, 0), 0);
+    CHECK(c.board->written.empty());
+}
+
+TEST("c_api", motor_init_and_home) {
+    // a C caller can initialize, home and move every motor
+    CFixture c;
+    c.board->clear();
+    CHECK_EQ(MCR_FocusInit(c.h, 8390, 7959, 0, 0, -1), 1);    // no move
+    CHECK(c.board->written.empty());
+    CHECK_EQ(MCR_ZoomInit(c.h, 3227, 3119, 1, 0, 800), 1);    // homes now
+    CHECK(!c.board->written.empty());
+    CHECK_EQ(MCR_Zoom_GetCurrentStep(c.h), 3119);
+    CHECK_EQ(MCR_IrisInit(c.h, 75, 1, -1), 1);
+    CHECK_EQ(MCR_Iris_GetCurrentStep(c.h), 0);
+    CHECK_EQ(MCR_IRCInit(c.h), 1);
+
+    CHECK_EQ(MCR_Focus_Home(c.h), 1);
+    CHECK_EQ(MCR_Focus_GetCurrentStep(c.h), 7959);
+    CHECK_EQ(MCR_Focus_MoveAbs(c.h, 4000, 0), 1);
+    CHECK_EQ(MCR_Focus_GetCurrentStep(c.h), 4000);
+    CHECK_EQ(MCR_Zoom_MoveRel(c.h, -100, 0), 1);
+    CHECK_EQ(MCR_Zoom_Home(c.h), 1);
+    CHECK_EQ(MCR_Zoom_GetCurrentStep(c.h), 3119);
+    CHECK_EQ(MCR_Iris_MoveAbs(c.h, 40, 0), 1);
+    CHECK_EQ(MCR_Iris_Home(c.h), 1);
+    CHECK_EQ(MCR_Iris_GetCurrentStep(c.h), 0);
+    CHECK_EQ(MCR_IRC_SetState(c.h, 2), 2);
+}
+
+TEST("c_api", motor_init_board_not_initialized) {
+    MCRControlHandle h = MCR_CreateEx("", 0, 0, 0);
+    Fixture::quietLog();
+    CHECK_EQ(MCR_FocusInit(h, 8390, 7959, 0, 0, -1), 0);
+    CHECK_EQ(MCR_ZoomInit(h, 3227, 3119, 0, 0, -1), 0);
+    CHECK_EQ(MCR_IrisInit(h, 75, 0, -1), 0);
+    CHECK_EQ(MCR_IRCInit(h), 0);
+    CHECK_EQ(MCR_Focus_Home(h), 0);
+    MCR_Destroy(h);
+}
+
 TEST("c_api", IRC_state) {
     CFixture c;
     c.initMotors();
@@ -182,6 +247,11 @@ TEST("c_api", no_exception_crosses_the_c_interface) {
     CHECK_EQ(MCR_Iris_MoveAbs(c.h, 10, 0), 0);
     CHECK_EQ(MCR_Iris_MoveRel(c.h, 10, 0), 0);
     CHECK_EQ(MCR_IRC_SetState(c.h, 1), 0);
+    CHECK_EQ(MCR_Focus_Home(c.h), 0);
+    CHECK_EQ(MCR_Zoom_Home(c.h), 0);
+    CHECK_EQ(MCR_Iris_Home(c.h), 0);
+    CHECK_EQ(MCR_FocusInit(c.h, 8390, 7959, 1, 0, -1), 0);    // homing move throws
+    CHECK_EQ(MCR_IrisInit(c.h, 75, 1, -1), 0);
     c.board->replyOverride = nullptr;
 }
 

@@ -14,7 +14,7 @@
 - **Threads:** the same thread-safety rules as the C++ API apply (one thread per handle).
 
 > [!IMPORTANT]
-> The C API doesn't have motor initialization functions yet, and motors that aren't initialized reject moves. Until those functions are added, use the [C++ API](Initialization-functions) if you need to move motors.
+> Initialize a motor (`MCR_FocusInit` etc.) before moving it. Moves on a motor that isn't initialized return `0`. The motor initialization functions were added in v3.5.3.
 
 ## Functions
 
@@ -34,6 +34,18 @@
 |---|---|
 | `int MCR_ReadFWRevision(MCRControlHandle h, char* buffer, int maxLen)` | Firmware revision, e.g. `"5.3.1.0.0"` |
 | `int MCR_ReadBoardSN(MCRControlHandle h, char* buffer, int maxLen)` | Serial number, e.g. `"055-001234"` |
+
+### Motor initialization
+
+The same as the [C++ init functions](Initialization-functions#focusinit). `move` non-zero = move to the home position now. `accel` is reserved: use `0`. `homingSpeed` `-1` = default speed.
+
+| Function | Description |
+|---|---|
+| `int MCR_FocusInit(h, int steps, int pi, int move, int accel, int homingSpeed)` | Set up the focus motor |
+| `int MCR_ZoomInit(h, int steps, int pi, int move, int accel, int homingSpeed)` | Set up the zoom motor |
+| `int MCR_IrisInit(h, int steps, int move, int homingSpeed)` | Set up the iris motor |
+| `int MCR_IRCInit(h)` | Set up the IR-cut filter |
+| `int MCR_Focus_Home(h)`, `MCR_Zoom_Home(h)`, `MCR_Iris_Home(h)` | [home](Motor-movement-functions#home) |
 
 ### Motors
 
@@ -67,6 +79,13 @@ int main(void) {
     MCR_ReadBoardSN(mcr, sn, sizeof sn);
     printf("Firmware %s, board %s\n", fw, sn);
 
+    /* TL1250 lens: initialize and home, then move */
+    if (MCR_FocusInit(mcr, 8390, 7959, 1, 0, -1) && MCR_IRCInit(mcr)) {
+        MCR_Focus_MoveAbs(mcr, 4000, 0);
+        printf("Focus at step %d\n", MCR_Focus_GetCurrentStep(mcr));
+        MCR_IRC_SetState(mcr, 1);
+    }
+
     MCR_Destroy(mcr);
     return 0;
 }
@@ -82,6 +101,8 @@ lib.MCR_Create.restype = ctypes.c_void_p
 lib.MCR_Create.argtypes = [ctypes.c_char_p]
 lib.MCR_IsInitialized.argtypes = [ctypes.c_void_p]
 lib.MCR_ReadFWRevision.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+lib.MCR_FocusInit.argtypes = [ctypes.c_void_p] + [ctypes.c_int] * 5
+lib.MCR_Focus_MoveAbs.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
 lib.MCR_Destroy.argtypes = [ctypes.c_void_p]
 
 mcr = lib.MCR_Create(b"COM4")
@@ -89,6 +110,8 @@ if lib.MCR_IsInitialized(mcr):
     buf = ctypes.create_string_buffer(32)
     lib.MCR_ReadFWRevision(mcr, buf, len(buf))
     print("Firmware", buf.value.decode())
+    if lib.MCR_FocusInit(mcr, 8390, 7959, 1, 0, -1):   # TL1250 focus, home now
+        lib.MCR_Focus_MoveAbs(mcr, 4000, 0)
 lib.MCR_Destroy(mcr)
 ```
 
