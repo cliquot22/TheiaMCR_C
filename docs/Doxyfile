@@ -1,0 +1,20 @@
+# Doxygen configuration: HTML reference pages from the public headers.
+# Run from the repository root:  doxygen docs/Doxyfile   (output in build-docs/html/index.html)
+# Only the settings that differ from the Doxygen defaults are listed.
+
+PROJECT_NAME           = "TheiaMCR_C"
+PROJECT_BRIEF          = "C++ and C library for the Theia Technologies MCR motor control boards"
+OUTPUT_DIRECTORY       = build-docs
+INPUT                  = include/TheiaMCR.h include/TheiaMCR_C.h docs/README.md
+USE_MDFILE_AS_MAINPAGE = docs/README.md
+EXTRACT_ALL            = NO
+EXTRACT_PRIVATE        = NO
+HIDE_UNDOC_MEMBERS     = YES
+ENABLE_PREPROCESSING   = YES
+MACRO_EXPANSION        = YES
+EXPAND_ONLY_PREDEF     = YES
+PREDEFINED             = THEIAMCR_API=
+GENERATE_HTML          = YES
+GENERATE_LATEX         = NO
+QUIET                  = YES
+WARN_IF_UNDOCUMENTED   = YES
