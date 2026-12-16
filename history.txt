@@ -4,7 +4,10 @@ v.3.5.3 (not released) C API motor initialization
                 C API: added MCR_FocusInit, MCR_ZoomInit, MCR_IrisInit, MCR_IRCInit and MCR_Focus_Home/MCR_Zoom_Home/MCR_Iris_Home
                     (before this, a C caller could not initialize the motors, so every C API move failed); unit tests in test_c_api.cpp
                 README ctypes example initializes the focus motor before moving it
-                wiki pages rewritten for the C++ API (were the Python module's API); added Getting started, C API, Logging and troubleshooting
+                documentation moved from the GitHub wiki to docs/ (versioned with the code): getting started, guides by task, C++ and C API
+                    reference, lens parameters.  The wiki pages link to docs/.  README shortened to an overview with links to docs/
+                Doxygen comments for every public function in TheiaMCR.h and TheiaMCR_C.h (docs/Doxyfile builds HTML reference pages)
+                the docs/ code examples are compiled with the unit tests (scripts/check_doc_snippets.py, doc_snippets target)
 
 v.3.5.2 261210 Input validation, device identification, and security fixes (based on Python TheiaMCR v.3.5.2/3.5.3)
                 bug: setRespectLimits() read past the end of the board reply when the reply was 11 bytes

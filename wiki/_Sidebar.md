@@ -1,15 +1,10 @@
 **[Home](Home)**
 
-**Guides**
-- [Getting started](Getting-started)
-- [Logging and troubleshooting](Logging-and-troubleshooting)
+**[Documentation](https://github.com/cliquot22/TheiaMCR_C/blob/main/docs/README.md)**
+- [Getting started](https://github.com/cliquot22/TheiaMCR_C/blob/main/docs/getting-started.md)
+- [C++ API](https://github.com/cliquot22/TheiaMCR_C/blob/main/docs/reference/cpp-api.md)
+- [C API](https://github.com/cliquot22/TheiaMCR_C/blob/main/docs/reference/c-api.md)
 
-**C++ API**
-- [Initialization](Initialization-functions)
-- [Motor movement](Motor-movement-functions)
-- [Information and settings](Information-and-setting-functions)
-
-**Other**
-- [C API](C-API)
+**Links**
 - [Releases](https://github.com/cliquot22/TheiaMCR_C/releases)
 - [Python package](https://github.com/cliquot22/TheiaMCR)

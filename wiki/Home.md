@@ -1,65 +1,27 @@
 # TheiaMCR_C
 
-C++ library for the Theia Technologies **MCR series motor control boards** (MCR IQ 400, 500 and 600). It drives the focus, zoom, iris and IR-cut filter (IRC) motors of Theia motorized lenses over a USB virtual COM port.
-
-```cpp
-#include "TheiaMCR.h"
-
-TheiaMCR::MCRControl MCR("COM4");      // open the board
-MCR.focusInit(8390, 7959);             // TL1250 lens: steps, PI position
-MCR.focus.moveAbs(4000);               // move focus to step 4000
-```
-
-> [!TIP]
-> New here? Start with **[Getting started](Getting-started)**.
+C++ and C library for the Theia Technologies **MCR series motor control boards** (MCR IQ 400, 500 and 600). It drives the focus, zoom, iris and IR-cut filter motors of Theia motorized lenses over a USB virtual COM port.
 
 ## Documentation
 
-| Page | What's in it |
+The documentation is in the repository's [`docs/` folder](https://github.com/cliquot22/TheiaMCR_C/blob/main/docs/README.md), kept with the code and included in each release's source package.
+
+| Task | Guide |
 |---|---|
-| [Getting started](Getting-started) | Download, add to your project, first program |
-| [Initialization functions](Initialization-functions) | `MCRControl`, motor initialization, closing the connection |
-| [Motor movement functions](Motor-movement-functions) | `home`, `moveAbs`, `moveRel`, IRC `state` |
-| [Information and setting functions](Information-and-setting-functions) | Firmware and serial number, speeds, limits, board EEPROM setup, communication check |
-| [C API](C-API) | Flat C functions in `TheiaMCR_C.h` for C, LabVIEW, MATLAB or Python `ctypes` |
-| [Logging and troubleshooting](Logging-and-troubleshooting) | Log levels, log files, common problems |
+| Install and write a first program | [Getting started](https://github.com/cliquot22/TheiaMCR_C/blob/main/docs/getting-started.md) |
+| Connect to the board and initialize (home) the motors | [Connect and initialize](https://github.com/cliquot22/TheiaMCR_C/blob/main/docs/guides/connect-and-initialize.md) |
+| Move focus, zoom and iris | [Move the motors](https://github.com/cliquot22/TheiaMCR_C/blob/main/docs/guides/move-motors.md) |
+| Switch the IR-cut filter | [Switch the IR filter](https://github.com/cliquot22/TheiaMCR_C/blob/main/docs/guides/ir-filter.md) |
+| Turn logging on or off | [Logging](https://github.com/cliquot22/TheiaMCR_C/blob/main/docs/guides/logging.md) |
+| Read the serial number and firmware revision | [Board information](https://github.com/cliquot22/TheiaMCR_C/blob/main/docs/guides/board-information.md) |
+| Fix a problem | [Troubleshooting](https://github.com/cliquot22/TheiaMCR_C/blob/main/docs/guides/troubleshooting.md) |
 
-## How it works
+Reference: [C++ API](https://github.com/cliquot22/TheiaMCR_C/blob/main/docs/reference/cpp-api.md) · [C API](https://github.com/cliquot22/TheiaMCR_C/blob/main/docs/reference/c-api.md) · [Lens parameters](https://github.com/cliquot22/TheiaMCR_C/blob/main/docs/lens-parameters.md)
 
-```mermaid
-flowchart LR
-    A[Your application] -->|TheiaMCR_C library| B[USB virtual COM port]
-    B --> C[MCR board]
-    C --> D[Focus]
-    C --> E[Zoom]
-    C --> F[Iris]
-    C --> G[IRC filter]
-```
+## Downloads
 
-The MCR board uses a byte-string command protocol. The library builds the commands, sends them, checks the board's replies and keeps track of each motor's step position. Create one `MCRControl` object for the board, then initialize each motor before moving it.
+[Releases](https://github.com/cliquot22/TheiaMCR_C/releases): prebuilt Windows and Linux packages, source, release notes.
 
-## Which package should I use?
+## Python
 
-| You are writing... | Use |
-|---|---|
-| A C++ application | `TheiaMCR.h`: the C++ classes, full API |
-| C, LabVIEW, MATLAB, or another language that loads a shared library | `TheiaMCR_C.h` with `TheiaMCR_C.dll` / `libTheiaMCR_C.so`. See [C API](C-API) |
-| A Python script | The [TheiaMCR Python package](https://github.com/cliquot22/TheiaMCR) (`pip install TheiaMCR`) with the same API |
-
-## Requirements
-
-- MCR board firmware 5.x or later
-- Windows x64 or Linux x64 (prebuilt packages), or any platform with a C++17 compiler and CMake 3.15+ (build from source)
-
-## Important notes
-
-- **Not thread-safe.** Use each `MCRControl` object from one thread at a time. See [Logging and troubleshooting](Logging-and-troubleshooting#thread-safety).
-- **Functions don't throw.** They return `false`, `-1`, `0` or an empty string on error and write a warning to the log.
-- **Lens parameters** (step counts and PI positions) come from the lens specification sheet. See [Initialization functions](Initialization-functions#lens-parameters).
-
-## Links
-
-- [Releases](https://github.com/cliquot22/TheiaMCR_C/releases): prebuilt packages and release notes
-- [README](https://github.com/cliquot22/TheiaMCR_C#readme): build options, unit tests
-- [MCR board documentation](https://www.theiatech.com/lenses/accessories/mcr/)
-- [Security policy](https://github.com/cliquot22/TheiaMCR_C/security/policy): reporting vulnerabilities
+Use the [TheiaMCR Python package](https://github.com/cliquot22/TheiaMCR) (`pip install TheiaMCR`).

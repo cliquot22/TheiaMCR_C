@@ -242,6 +242,34 @@ if(BUILD_TESTS)
     )
     target_include_directories(TheiaMCR_hardware_check PRIVATE include)
     target_link_libraries(TheiaMCR_hardware_check PRIVATE spdlog theiamcr_hardening)
+
+    # compile the code examples in docs/ (compile only, not run) so they can't drift from the API (needs Python 3)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        file(GLOB_RECURSE DOC_PAGES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/docs/*.md)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+            ${DOC_PAGES} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_doc_snippets.py)
+        execute_process(
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_doc_snippets.py
+                    ${CMAKE_CURRENT_SOURCE_DIR}/docs ${CMAKE_CURRENT_BINARY_DIR}/doc_snippets
+            RESULT_VARIABLE DOC_SNIPPETS_RESULT)
+        if(NOT DOC_SNIPPETS_RESULT EQUAL 0)
+            message(FATAL_ERROR "docs/: a Python example has a syntax error (see above)")
+        endif()
+        enable_language(C)
+        file(GLOB DOC_SNIPPET_SOURCES ${CMAKE_CURRENT_BINARY_DIR}/doc_snippets/snippet_*.cpp
+                                      ${CMAKE_CURRENT_BINARY_DIR}/doc_snippets/snippet_*.c)
+        add_library(doc_snippets OBJECT ${DOC_SNIPPET_SOURCES})
+        target_include_directories(doc_snippets PRIVATE include)
+        target_link_libraries(doc_snippets PRIVATE spdlog)
+        if(MSVC)
+            target_compile_options(doc_snippets PRIVATE /wd4189)   # unused local variables in short examples
+        else()
+            target_compile_options(doc_snippets PRIVATE -Wno-unused-variable)
+        endif()
+    else()
+        message(STATUS "Python 3 not found: the docs/ code examples are not compiled")
+    endif()
 endif()
 
 # ==============================================================================
