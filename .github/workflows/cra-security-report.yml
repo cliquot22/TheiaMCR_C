@@ -100,6 +100,32 @@ jobs:
           echo "✓ Dependabot: $(jq length report/dependabot-open.json) open," \
             "$(jq length report/dependabot-dismissed.json) dismissed"
 
+      # ── 3b. SBOM of the bundled components (CRA Annex I Part II §1) ──────────
+      # GitHub's dependency graph cannot see spdlog and fmt (copied into include/), so sbom/TheiaMCR_C.cdx.json is kept
+      # by hand.  Check it against the code, set the release version and timestamp, and attach it to the release.
+      - name: Prepare SBOM of bundled components
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION=$(sed -n 's/^project(TheiaMCR_C VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          SPDLOG=$(grep -E 'define SPDLOG_VER_(MAJOR|MINOR|PATCH) ' include/spdlog/version.h | awk '{print $3}' | paste -sd. -)
+          FMTN=$(grep -E 'define FMT_VERSION ' include/spdlog/fmt/bundled/base.h | awk '{print $3}')
+          FMT="$((FMTN / 10000)).$((FMTN / 100 % 100)).$((FMTN % 100))"
+          SBOM_SPDLOG=$(jq -r '.components[] | select(.name == "spdlog") | .version' sbom/TheiaMCR_C.cdx.json)
+          SBOM_FMT=$(jq -r '.components[] | select(.name == "fmt") | .version' sbom/TheiaMCR_C.cdx.json)
+          [ "$SPDLOG" = "$SBOM_SPDLOG" ] || echo "::warning::SBOM lists spdlog $SBOM_SPDLOG but include/ has $SPDLOG"
+          [ "$FMT" = "$SBOM_FMT" ] || echo "::warning::SBOM lists fmt $SBOM_FMT but include/ has $FMT"
+          [ "v$VERSION" = "$TAG" ] || echo "::warning::CMakeLists.txt version $VERSION does not match $TAG"
+          jq --arg v "$VERSION" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
+              .metadata.timestamp = $t
+            | .metadata.component.version = $v
+            | .metadata.component["bom-ref"] = "TheiaMCR_C@" + $v
+            | .metadata.component.purl = "pkg:github/cliquot22/TheiaMCR_C@v" + $v
+            | (.components[] | select(.name == "SimpleSerial") | .version) = $v
+            | (.dependencies[] | select(.ref | startswith("TheiaMCR_C@")) | .ref) = "TheiaMCR_C@" + $v
+          ' sbom/TheiaMCR_C.cdx.json > "report/theiaMCR_C-v${VERSION}-sbom.cdx.json"
+          echo "✓ SBOM prepared: report/theiaMCR_C-v${VERSION}-sbom.cdx.json (spdlog $SPDLOG, fmt $FMT)"
+
       # ── 4. Generate HTML report ─────────────────────────────────────────────
       - name: Generate HTML report
         env:
@@ -117,12 +143,13 @@ jobs:
           path: report/
           retention-days: 365
 
-      # ── 6. Attach to release (HTML report + SBOM JSON) ──────────────────────
+      # ── 6. Attach to release (HTML report + SBOM JSON files) ──────────────────────
       - name: Attach to release
         if: github.event_name == 'release'
         run: |
           gh release upload "${{ github.ref_name }}" \
             report/cra-evidence-report.html \
             report/sbom.spdx.json \
+            report/theiaMCR_C-v*-sbom.cdx.json \
             --clobber
           echo "✓ Evidence attached to release ${{ github.ref_name }}"
