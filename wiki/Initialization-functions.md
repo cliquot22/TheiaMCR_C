@@ -1,231 +1,150 @@
-The board must be initialized before any commands can be sent. After the board is initialized, each motor must be initialized individually. Motor initialization creates a motor instance (e.g. `MCR.focus`) that gives access to all movement and configuration functions for that motor.
+Open the board connection first, then initialize each motor you use. A motor that isn't initialized rejects every move (the function returns `false` and logs a warning).
 
-**Initialization sequence:**
-1. `MCRControl()` — open the board connection and initialize the controller sub-class
-2. `focusInit()`, `zoomInit()`, `irisInit()`, `IRCInit()` — initialize each motor sequentially
-3. `close()` — release the connection when done (unless done automatically when the program is terminated)
+```cpp
+TheiaMCR::MCRControl MCR("COM4");   // 1. open the board
+MCR.focusInit(8390, 7959);          // 2. initialize the motors
+MCR.zoomInit(3227, 3119);
+MCR.irisInit(75);
+MCR.IRCInit();
+// ... use the motors ...
+MCR.close();                        // 3. optional: the destructor also closes the port
+```
+
+**On this page:** [MCRControl](#mcrcontrol) · [focusInit](#focusinit) · [zoomInit](#zoominit) · [irisInit](#irisinit) · [IRCInit](#ircinit) · [close](#close) · [Lens parameters](#lens-parameters) · [Motor variables](#motor-variables)
 
 ---
 
-## Class Initialization
+## MCRControl
 
-```python
-MCRControl(serialPortName, moduleDebugLevel=False, communicationDebugLevel=False, logFiles=True)
+```cpp
+TheiaMCR::MCRControl(const std::string& portName,
+                     bool logFiles = true,
+                     bool moduleDebugLevel = false,
+                     bool communicationDebugLevel = false);
 ```
 
-Top-level class for all interactions with the MCR600 series boards. Opens the serial port and confirms the connection by reading the board firmware version. The `controllerClass` sub-class is created automatically as `MCR.MCRBoard`.
+Opens the serial port and checks that an MCR board with firmware 5.x or later replies. If it doesn't, the port is closed again and `isInitialized()` returns `false`.
 
-**Parameters**
+| Parameter | Default | Description |
+|---|---|---|
+| `portName` | | Serial port, e.g. `"COM4"` or `"/dev/ttyUSB0"` |
+| `logFiles` | `true` | Also write the log to a file. See [Logging](Logging-and-troubleshooting#logging) |
+| `moduleDebugLevel` | `false` | Log at debug level instead of info |
+| `communicationDebugLevel` | `false` | Log every command and reply byte (trace level). For troubleshooting only |
 
-| Name | Type | Default | Description |
-|------|------|---------|-------------|
-| `serialPortName` | `str` | — | Serial port name (e.g. `'com4'` or `'/dev/ttyAMA0'`) |
-| `moduleDebugLevel` | `bool` | `False` | Set `True` to enable DEBUG-level console logging (default is INFO) |
-| `communicationDebugLevel` | `bool` | `False` | Set `True` to print all serial port traffic to the console. Implies `moduleDebugLevel=True`. Not recommended in production. |
-| `logFiles` | `bool` | `True` | Set `True` to write log files to the user's local application data directory |
+The object can't be copied. It has four motor members: `focus`, `zoom`, `iris` and `IRC`.
 
-**Class variables**
+### isInitialized
+
+```cpp
+bool isInitialized() const;
+```
+
+`true` while the port is open and the board replied when the object was created. Check it before initializing the motors.
+
+```cpp
+TheiaMCR::MCRControl MCR("COM4");
+if (!MCR.isInitialized()) {
+    std::cerr << "No MCR board on COM4\n";
+    return 1;
+}
+```
+
+---
+
+## focusInit
+
+```cpp
+bool focusInit(int steps, int pi, bool move = true, int accel = 0, int homingSpeed = -1);
+```
+
+Sets up the focus motor (`MCR.focus`) and, by default, moves it to its home (PI) position so the step count is known.
+
+| Parameter | Default | Description |
+|---|---|---|
+| `steps` | | Total steps in the full range of travel (0–65535) |
+| `pi` | | Step number of the photo interrupter (PI) home switch (0–`steps`) |
+| `move` | `true` | Move to the PI position now. With `false`, `currentStep` stays 0 until you call `home()` |
+| `accel` | `0` | Acceleration steps. Reserved for future firmware |
+| `homingSpeed` | `-1` | Homing speed in pps (200–2000). `-1` uses the default, 1200 pps |
+
+**Returns** `true` on success. `false` if the board isn't initialized, a parameter is out of range, or the homing move failed.
+
+```cpp
+MCR.focusInit(8390, 7959);                    // TL1250, home now
+MCR.focusInit(8390, 7959, false);             // don't move yet
+MCR.focusInit(8390, 7959, true, 0, 800);      // home at 800 pps
+```
+
+## zoomInit
+
+```cpp
+bool zoomInit(int steps, int pi, bool move = true, int accel = 0, int homingSpeed = -1);
+```
+
+Same as [focusInit](#focusinit), for the zoom motor (`MCR.zoom`).
+
+```cpp
+MCR.zoomInit(3227, 3119);   // TL1250: PI near the high end
+MCR.zoomInit(4073, 154);    // TL410: PI near step 0
+```
+
+## irisInit
+
+```cpp
+bool irisInit(int steps, bool move = true, int homingSpeed = -1);
+```
+
+Sets up the iris motor (`MCR.iris`). The iris has no PI switch. Homing drives it to its end stop and sets the position to step 0.
+
+| Parameter | Default | Description |
+|---|---|---|
+| `steps` | | Total steps in the full range of travel |
+| `move` | `true` | Move to step 0 now |
+| `homingSpeed` | `-1` | Homing speed in pps (10–200). `-1` uses the default, 100 pps |
+
+## IRCInit
+
+```cpp
+bool IRCInit();
+```
+
+Sets up the IR-cut filter motor (`MCR.IRC`). The IRC is a DC motor: it is switched by [`IRC.state()`](Motor-movement-functions#ircstate), not by step positions. Returns `false` only if the board isn't initialized.
+
+---
+
+## close
+
+```cpp
+void close();
+```
+
+Closes the serial port and resets all four motors to "not initialized". The destructor calls `close()` for you, so you only need it to release the port early. To connect again, create a new `MCRControl` object.
+
+---
+
+## Lens parameters
+
+From the lens specification sheet:
+
+| Lens | focusInit | zoomInit | irisInit |
+|---|---|---|---|
+| TL1250 (-N) | `focusInit(8390, 7959)` | `zoomInit(3227, 3119)` | `irisInit(75)` |
+| TL410 (-R) | `focusInit(9353, 8652)` | `zoomInit(4073, 154)` | `irisInit(75)` |
+
+The motor travels from step 0 (hard stop) through `PIStep` to `maxSteps` (hard stop). Hitting a hard stop makes the step count wrong. Call `home()` to recover.
+
+## Motor variables
+
+Public members of each motor (`MCR.focus`, `MCR.zoom`, `MCR.iris`, `MCR.IRC`). Read them freely. Change them only through the functions.
 
 | Variable | Description |
-|----------|-------------|
-| `MCRInitialized` | `True` when the class is successfully initialized (logging started) |
-| `boardInitialized` | `True` when this board instance is initialized and the COM port is open |
-| `boardCommunicationState` | `True` when the COM port is open and the board is responding |
-| `boardCommunicationRestarts` | Count of times the COM port has been automatically reconnected |
-
-**Sub-classes**
-
-| Sub-class | Access | Description |
-|-----------|--------|-------------|
-| `motor` | `MCR.focus`, `MCR.zoom`, `MCR.iris`, `MCR.IRC` | Motor movement and configuration (created by each motor init function) |
-| `controllerClass` | `MCR.MCRBoard` | Board-level commands (firmware revision, serial number, communication path) |
-| `MCRCom` | internal | Serial port communication — not for direct use |
-
-**Example**
-
-```cpp
-#include "TheiaMCR.h"
-#include <iostream>
-
-int main() {
-    auto MCR = new TheiaMCR::MCRControl("COM4", true, false, false);
-    if (!MCR->isInitialized()) {
-        std::cerr << "Board not found. Check the COM port." << std::endl;
-        delete MCR;
-        return 1;
-    }
-    std::cout << "Board initialized: " << MCR->isInitialized() << std::endl;
-    
-    MCR->close();
-    delete MCR;
-    return 0;
-}
-```
-
----
-
-## Motor Initialization
-
-### focusInit
-
-```python
-focusInit(steps, pi, move=True, accel=0, homingSpeed=-1) -> bool
-```
-
-Initialize the focus motor. Creates the `MCR.focus` motor instance. Must be called after board initialization.
-
-**Parameters**
-
-| Name | Type | Default | Description |
-|------|------|---------|-------------|
-| `steps` | `int` | — | Maximum number of steps for the full focus range |
-| `pi` | `int` | — | Step position of the photo interrupter (PI) limit switch |
-| `move` | `bool` | `True` | `True` to move the motor to the home (PI) position during initialization; `False` to initialize without moving |
-| `accel` | `int` | `0` | Motor acceleration steps. See firmware documentation for support (not currently supported v.5.3.1.2.0). |
-| `homingSpeed` | `int` | `-1` | Speed (pps) to use when homing. Uses the default speed if set to `-1` or out of range. Defaults to 1200pps. |
-
-**Returns** `True` if initialization succeeded, `False` otherwise.
-
-**Example**
-
-```cpp
-// TL1250 lens
-bool success = MCR->focusInit(8390, 7959);
-
-// Initialize without moving to home
-success = MCR->focusInit(8390, 7959, false);
-
-// Set a custom homing speed
-success = MCR->focusInit(8390, 7959, true, 0, 800);
-```
-
----
-
-### zoomInit
-
-```python
-zoomInit(steps, pi, move=True, accel=0, homingSpeed=-1) -> bool
-```
-
-Initialize the zoom motor. Creates the `MCR.zoom` motor instance. Must be called after board initialization.
-
-**Parameters**
-
-| Name | Type | Default | Description |
-|------|------|---------|-------------|
-| `steps` | `int` | — | Maximum number of steps for the full zoom range |
-| `pi` | `int` | — | Step position of the photo interrupter (PI) limit switch |
-| `move` | `bool` | `True` | `True` to move the motor to the home (PI) position during initialization; `False` to initialize without moving |
-| `accel` | `int` | `0` | Motor acceleration steps. See firmware documentation for support (not currently supported v.5.3.1.2.0). |
-| `homingSpeed` | `int` | `-1` | Speed (pps) to use when homing. Uses the default speed if set to `-1` or out of range. Defaults to 1200pps. |
-
-**Returns** `True` if initialization succeeded, `False` otherwise.
-
-**Example**
-
-```cpp
-// TL1250 lens
-bool success = MCR->zoomInit(3227, 3119);
-
-// TL410 lens (PI near step 0)
-success = MCR->zoomInit(4073, 154);
-```
-
----
-
-### irisInit
-
-```python
-irisInit(steps, move=True, homingSpeed=-1) -> bool
-```
-
-Initialize the iris motor. Creates the `MCR.iris` motor instance. The iris motor does not have a photo interrupter limit switch; it uses a hard stop at step 0 (fully open) for homing. Must be called after board initialization.
-
-**Parameters**
-
-| Name | Type | Default | Description |
-|------|------|---------|-------------|
-| `steps` | `int` | — | Maximum number of steps (fully closed position) |
-| `move` | `bool` | `True` | `True` to move the iris to the fully open (home) position during initialization; `False` to initialize without moving |
-| `homingSpeed` | `int` | `-1` | Speed (pps) to use when homing. Uses the default speed if set to `-1` or out of range. Defaults to 100pps. |
-
-**Returns** `True` if initialization succeeded, `False` otherwise.
-
-**Example**
-
-```cpp
-bool success = MCR->irisInit(75);
-```
-
----
-
-### IRCInit
-
-```python
-IRCInit() -> bool
-```
-
-Initialize the IRC (IR cut filter) motor. Creates the `MCR.IRC` motor instance. The IRC motor is a DC motor and is controlled differently from the stepper motors: it is driven for a fixed activation time rather than a step count.
-
-At the default speed of 1000 pps, each step corresponds to approximately 1 ms of activation time. The maximum of 1000 steps gives 1 second of activation.
-
-**Returns** `True` if initialization succeeded, `False` otherwise.
-
-**Example**
-
-```cpp
-bool success = MCR->IRCInit();
-```
-
----
-
-## Closing the Connection
-
-### close
-
-```python
-close()
-```
-
-Close the serial port and release all resources held by the MCR board instance. After calling `close()`, the `MCR` instance cannot be used again — create a new instance to reconnect.
-
-**Example**
-
-```cpp
-MCR->close();
-delete MCR;
-```
-
----
-
-## Complete Initialization Example
-
-```cpp
-#include "TheiaMCR.h"
-#include <iostream>
-
-int main() {
-    // Initialize board
-    auto MCR = new TheiaMCR::MCRControl("COM4", true, false, false);
-    if (!MCR->isInitialized()) {
-        std::cerr << "Board not found" << std::endl;
-        delete MCR;
-        return 1;
-    }
-    
-    // Initialize motors (TL1250 lens)
-    MCR->focusInit(8390, 7959);
-    MCR->zoomInit(3227, 3119);
-    MCR->irisInit(75);
-    MCR->IRCInit();
-    
-    std::cout << "Focus at step: " << MCR->focus.currentStep << std::endl;
-    std::cout << "Zoom at step:  " << MCR->zoom.currentStep << std::endl;
-    
-    // ... use the motors ...
-    
-    MCR->close();
-    delete MCR;
-    return 0;
-}
-```
+|---|---|
+| `initialized` | `true` after a successful `...Init()` |
+| `currentStep` | Current step position, as tracked by the library |
+| `maxSteps` | Total steps in the range of travel |
+| `PIStep` | Step number of the PI home switch |
+| `PISide` | `1` if the PI is at the high-step end, `-1` if it's at the low end |
+| `currentSpeed` | Speed in pps used by moves |
+| `homingSpeed` | Speed in pps used by `home()` |
+| `respectLimits` | `true` if the board stops the motor at the PI switch (default) |

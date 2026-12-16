@@ -1,169 +1,109 @@
-These functions move the focus, zoom, and iris stepper motors, and set the IRC filter position. All movement functions are called on the motor instance (e.g. `MCR.focus.moveAbs(1000)`).
+Move functions are called on a motor: `MCR.focus`, `MCR.zoom` or `MCR.iris`. The IRC filter has its own `state()` function.
 
-> **Note:** The iris motor does not have a photo interrupter (PI) limit switch. The IRC motor is a DC motor and only supports the `state()` function — not `home()`, `moveAbs()`, or `moveRel()`.
+**On this page:** [How moves work](#how-moves-work) · [home](#home) · [moveAbs](#moveabs) · [moveRel](#moverel) · [IRC.state](#ircstate)
+
+| Function | focus / zoom | iris | IRC |
+|---|:-:|:-:|:-:|
+| `home()` | ✓ | ✓ | |
+| `moveAbs(step, speed)` | ✓ | ✓ | |
+| `moveRel(steps, speed, correctForBL)` | ✓ | ✓ | |
+| `state(newState)` | | | ✓ |
 
 ---
 
-## Move Responses
+## How moves work
 
-Every movement command returns an integer status code. A return value of `0` (`ERR_OK`) indicates success. Negative values indicate an error. See the [error code table](https://github.com/cliquot22/TheiaMCR/wiki#error-codes) on the Home page.
-
-**Checking for stale responses:** The MCR board response buffer is not automatically cleared. To confirm a response belongs to the most recent move command, request the firmware revision or board serial number immediately before reading the move response. This changes the first response byte from `0x74` (move response) to a different value, so a leading `0x74` byte can be confidently attributed to the latest move.
-
-```cpp
-MCR->focus.home();                      // response starts with 0x74
-MCR->readFWRevision();                  // response starts with 0x76
-MCR->focus.moveAbs(1000);               // response starts with 0x74
-```
-
-If a move fails, check `MCR.boardCommunicationState` to see whether the COM port is still connected. The number of automatic reconnections is counted in `MCR.boardCommunicationRestarts`.
+- **Blocking:** each function sends the command and waits until the board reports that the move is done.
+- **Success check:** a move succeeds only if the board replies "move done" (`74 00 0D`). Only then is `currentStep` updated.
+- **Failed moves:** if the board replies "move failed", sends something else, or doesn't reply, the function returns `false` and logs an error. The library then checks the connection (see [`checkBoardCommunication`](Information-and-setting-functions#checkboardcommunication)) but doesn't repeat the move. The motor position is unknown after a failed move, so call `home()` before moving again.
+- **Input checks:** inputs are checked before anything is sent. An out-of-range value is rejected with a warning and the motor doesn't move.
+- **Speed:** the optional `speed` argument is in pulses per second. `0` (the default) uses the motor's current speed. Allowed ranges are 200–2000 pps for focus and zoom, and 10–200 pps for the iris.
 
 ---
 
 ## home
 
-```python
-home() -> int
+```cpp
+bool home();
 ```
 
-`motor` class function. Send the motor to its home position — the step number of the photo interrupter (PI) limit switch position. After a successful home move, `motor.currentStep` is set to `motor.PIStep`.
+Moves the motor to its home position and sets `currentStep` to `PIStep` (or 0 for the iris).
 
-If the current step is already beyond the PI position, the motor first moves away from the PI before seeking it again. This ensures the PI trigger is a clean approach.
+- **Focus and zoom:** the motor seeks the PI switch. If it is already past the PI, it first backs away so it approaches the switch from the correct side.
+- **PI limit:** if `respectLimits` is off, it is switched on for the homing move and switched off again afterwards.
+- **Iris:** the iris has no PI switch. It moves to its end stop at step 0.
+- **Speed:** homing uses `homingSpeed`.
 
-The `respectLimits` flag is temporarily set to `True` for the homing move and then restored to its previous value.
-
-> Not supported for the IRC motor.
-
-**Parameters** None.
-
-**Returns**
-
-| Value | Meaning |
-|-------|---------|
-| `0` | Success |
-| `-62` (`ERR_BAD_MOVE`) | PI was not triggered (call motor init first, or check wiring) |
-| `-73` (`ERR_NOT_SUPPORTED`) | Function not supported for this motor |
-
-**Example**
+**Returns** `true` on success. `false` if the motor isn't initialized, it's the IRC, or the move failed.
 
 ```cpp
-int result = MCR->focus.home();
-if (result == 0) {
-    std::cout << "Focus homed to step " << MCR->focus.currentStep << std::endl;
-}
+if (MCR.focus.home())
+    std::cout << "Focus at PI step " << MCR.focus.currentStep << "\n";
 ```
-
----
 
 ## moveAbs
 
-```python
-moveAbs(step) -> int
+```cpp
+bool moveAbs(int step, int speed = 0);
 ```
 
-`motor` class function. Move the motor to an absolute step position. The firmware uses the PI limit switch as a reference: the motor first travels to the home (PI) position and then moves to the target step from there. This approach guarantees accurate, repeatable absolute positioning regardless of where the motor started.
+Moves to an absolute step number. Focus and zoom first seek the PI switch and then move the required distance from it. The iris moves to its end stop first. Either way, the final position doesn't depend on where the motor started.
 
-If `respectLimits` is `True` (the default), the target step cannot exceed the PI step position. If `respectLimits` is `False`, the motor can move beyond the PI position in two segments: the first move goes to the PI, and the second continues past it to reach the target.
+| Parameter | Default | Description |
+|---|---|---|
+| `step` | | Target step, 0–10000. Keep it within 0–`maxSteps` for your lens |
+| `speed` | `0` | Speed in pps. `0` uses `currentSpeed` |
 
-> Not supported for the IRC motor.
-
-**Parameters**
-
-| Name | Type | Description |
-|------|------|-------------|
-| `step` | `int` | Target step number to move to. Must be ≥ 0 and ≤ `motor.maxSteps`. |
-
-**Returns**
-
-| Value | Meaning |
-|-------|---------|
-| `0` | Success |
-| `-62` (`ERR_BAD_MOVE`) | Move failed (homing error or communication error) |
-| `-69` (`ERR_RANGE`) | Target step is negative (out of range) |
-| `-73` (`ERR_NOT_SUPPORTED`) | Function not supported for this motor |
-
-> If the target exceeds `maxSteps`, it is silently clipped to `maxSteps` with a warning logged.
-
-**Example**
+**Returns** `true` on success. `false` if the motor isn't initialized, it's the IRC, a parameter is out of range, or the move failed.
 
 ```cpp
-// Move focus to step 4000
-int result = MCR->focus.moveAbs(4000);
+MCR.focus.moveAbs(4000);         // current speed
+MCR.zoom.moveAbs(1500, 800);     // 800 pps
 ```
-
----
 
 ## moveRel
 
-```python
-moveRel(steps, correctForBL=True) -> int
+```cpp
+bool moveRel(int steps, int speed = 0, bool correctForBL = true);
 ```
 
-`motor` class function. Move the motor by a relative number of steps from its current position. 
+Moves by a number of steps from the current position.
 
-**Backlash correction:** When moving toward the PI position (`correctForBL=True`), the motor overshoots by up to 60 steps and then moves back. This compensates for mechanical backlash and ensures the final position is approached consistently from the same direction.  When moving away from the PI home position, there is no overshoot process and the motor ends at the target position.  
+| Parameter | Default | Description |
+|---|---|---|
+| `steps` | | Steps to move, −10000 to +10000. The sign sets the direction. `0` is no move and returns `true` |
+| `speed` | `0` | Speed in pps. `0` uses `currentSpeed` |
+| `correctForBL` | `true` | Backlash correction for focus and zoom (see below) |
 
-If `respectLimits` is `True`, the move is clipped to the PI step position limit. If `respectLimits` is `False`, the move is clipped to the hard stop (`maxSteps` / 0). Exceeding the hard stop will cause the step counter to be incorrect, requiring re-initialization.
+**Backlash correction:** when focus or zoom moves **toward** the PI, it overshoots the target by up to 60 steps and comes back, so every position is reached from the same direction. Moves away from the PI, and iris moves, go straight to the target.
 
-> Not supported for the IRC motor.
+**Range:** with `respectLimits` on, the board stops the motor at the PI switch. With it off, the motor can travel to the hard stops. Going past a hard stop makes `currentStep` wrong, so call `home()` to recover.
 
-**Parameters**
-
-| Name | Type | Default | Description |
-|------|------|---------|-------------|
-| `steps` | `int` | — | Number of steps to move. Positive = away from PI; negative = toward PI. |
-| `correctForBL` | `bool` | `True` | Set `True` to apply backlash compensation when moving toward the PI. |
-
-**Returns**
-
-| Value | Meaning |
-|-------|---------|
-| `0` | Success |
-| `-62` (`ERR_BAD_MOVE`) | Move failed |
-| `-73` (`ERR_NOT_SUPPORTED`) | Function not supported for this motor |
-
-**Example**
+**Returns** `true` on success. `false` if the motor isn't initialized, it's the IRC, a parameter is out of range, or the move failed.
 
 ```cpp
-// Move focus +500 steps (with default backlash correction)
-int result = MCR->focus.moveRel(500);
-
-// Move zoom -200 steps with no backlash correction
-result = MCR->zoom.moveRel(-200, false);
+MCR.focus.moveRel(500);              // with backlash correction
+MCR.zoom.moveRel(-200, 0, false);    // no backlash correction
 ```
-
----
 
 ## IRC.state
 
-```python
-IRC.state(state) -> int
+```cpp
+int state(int newState);
 ```
 
-`motor` class function. Set the IRC (IR cut filter) switch to the visible or clear filter position (or other internal filters depending on the lens model). The IRC motor is a DC motor that activates for a fixed time — it is not position-controlled like the stepper motors. The activation duration is set by `IRCInit()` (default: 50 ms).
+Switches the IR-cut filter. The IRC motor is a DC motor that is driven for a fixed time (50 ms) in one direction or the other.
 
-> Only supported for the IRC motor. Calling `state()` on a stepper motor returns `ERR_NOT_SUPPORTED`.
+| `newState` | Filter |
+|---|---|
+| `1` | Visible (IR-cut) filter |
+| `2` | Clear filter (full spectrum) |
 
-**Parameters**
+Some lens models have other filters in these positions. See the lens specification.
 
-| Name | Type | Description |
-|------|------|-------------|
-| `state` | `int` | `1` = visible (IR-blocking) filter; `2` = clear filter |
-
-**Returns**
-
-| Value | Meaning |
-|-------|---------|
-| `1` or `2` | New state (matches the input on success) |
-| `-62` (`ERR_BAD_MOVE`) | Move failed |
-| `-73` (`ERR_NOT_SUPPORTED`) | Called on a non-IRC motor |
-
-**Example**
+**Returns** the new state (`1` or `2`) on success, or `0` if the IRC isn't initialized, `newState` is out of range, it was called on another motor, or the move failed.
 
 ```cpp
-// Switch to IR-blocking (visible light) filter
-MCR->IRC.state(1);
-
-// Switch to clear (full spectrum) filter
-MCR->IRC.state(2);
+MCR.IRC.state(1);   // day: IR-cut
+MCR.IRC.state(2);   // night: clear
 ```

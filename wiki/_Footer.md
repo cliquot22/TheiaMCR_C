@@ -1,0 +1,1 @@
+TheiaMCR_C v3.5.2 · © 2023–2026 [Theia Technologies](https://www.theiatech.com) · [BSD-3-Clause license](https://github.com/cliquot22/TheiaMCR_C/blob/main/LICENSE) · [Report an issue](https://github.com/cliquot22/TheiaMCR_C/issues)
