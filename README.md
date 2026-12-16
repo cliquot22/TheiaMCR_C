@@ -132,12 +132,16 @@ import ctypes
 lib = ctypes.CDLL("./TheiaMCR_C.dll")  # or libTheiaMCR_C.so on Linux
 lib.MCR_Create.restype = ctypes.c_void_p
 lib.MCR_Create.argtypes = [ctypes.c_char_p]
-lib.MCR_Focus_MoveAbs.restype = ctypes.c_int
+lib.MCR_IsInitialized.argtypes = [ctypes.c_void_p]
+lib.MCR_FocusInit.argtypes = [ctypes.c_void_p] + [ctypes.c_int] * 5
 lib.MCR_Focus_MoveAbs.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+lib.MCR_Destroy.argtypes = [ctypes.c_void_p]
 
 handle = lib.MCR_Create(b"COM4")
 if lib.MCR_IsInitialized(handle):
-    lib.MCR_Focus_MoveAbs(handle, 6000, 1200)
+    # TL1250 focus: steps, PI, move home now, accel, homing speed (-1 = default)
+    if lib.MCR_FocusInit(handle, 8390, 7959, 1, 0, -1):
+        lib.MCR_Focus_MoveAbs(handle, 6000, 1200)
 lib.MCR_Destroy(handle)
 ```
 

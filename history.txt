@@ -1,5 +1,11 @@
 # TheiaMCR_C Revision History
 
+v.3.5.3 (not released) C API motor initialization
+                C API: added MCR_FocusInit, MCR_ZoomInit, MCR_IrisInit, MCR_IRCInit and MCR_Focus_Home/MCR_Zoom_Home/MCR_Iris_Home
+                    (before this, a C caller could not initialize the motors, so every C API move failed); unit tests in test_c_api.cpp
+                README ctypes example initializes the focus motor before moving it
+                wiki pages rewritten for the C++ API (were the Python module's API); added Getting started, C API, Logging and troubleshooting
+
 v.3.5.2 261210 Input validation, device identification, and security fixes (based on Python TheiaMCR v.3.5.2/3.5.3)
                 bug: setRespectLimits() read past the end of the board reply when the reply was 11 bytes
                 bug: any board reply was accepted as an MCR board; the FW reply is now checked (7 bytes, 0x76...0x0D, FW 5.x or later)

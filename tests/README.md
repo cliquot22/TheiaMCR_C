@@ -80,7 +80,7 @@ The categories match the Python TheiaMCR test files and the security requirement
 | Category | File | Requirement | What is tested |
 |----------|------|-------------|----------------|
 | `input_validation` | [cpp/test_input_validation.cpp](cpp/test_input_validation.cpp) | SW-01 | min, max, out-of-range, negative and INT_MIN / INT_MAX values for every public function; nothing is written to the port for an invalid value |
-| `c_api` | [cpp/test_c_api.cpp](cpp/test_c_api.cpp) | SW-01, SW-02 | C interface: NULL handles and buffers, buffer sizes and truncation, no C++ exception crosses the C interface |
+| `c_api` | [cpp/test_c_api.cpp](cpp/test_c_api.cpp) | SW-01, SW-02 | C interface: NULL handles and buffers, buffer sizes and truncation, motor initialization and homing (range checks, nothing sent for invalid values), no C++ exception crosses the C interface |
 | `fuzz_sendCmd` | [cpp/test_fuzz_sendCmd.cpp](cpp/test_fuzz_sendCmd.cpp) | SW-02, SW-03 | random 0-500 byte commands through `sendCmd`; malformed, truncated, oversized, delayed, endless and random replies |
 | `fuzz_target` | [cpp/test_fuzz_target.cpp](cpp/test_fuzz_target.cpp) | SW-03 | the libFuzzer target with 3000 fixed random inputs (runs in every build) |
 | `error_handling` | [cpp/test_error_handling.cpp](cpp/test_error_handling.cpp) | SW-02, SW-03 | error replies, no reply and port failures for every board command; a failed move does not change the position and is not repeated |
