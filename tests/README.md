@@ -1,6 +1,6 @@
 # TheiaMCR_C Tests
 
-This folder has the unit tests for the C++ / C library, the script that writes the CRA test report, and the Python comparison test against the TheiaMCR Python module.
+This folder has the unit tests for the C++ / C library, the scripts that run them (`run_all_tests.py`) and make the CRA evidence after a release (`generate_CRA_evidence.py`), and the Python comparison test against the TheiaMCR Python module.
 
 No MCR board is needed for the unit tests.  The serial port is replaced by a byte-level mock board ([cpp/MockMCRBoard.h](cpp/MockMCRBoard.h)) that records every command the library writes and returns the replies of a real board (FW 5.3.1).  It can also simulate errors: error and malformed replies, no reply, a slow board, a board that keeps sending, write / read errors and an unplugged USB cable.
 
@@ -26,7 +26,7 @@ Or run the test program directly:
 
 A full run takes about one minute.  Most of that time is the tests that wait for the 2 second reply time-out of a board that does not answer.
 
-### Full run for the CRA evidence
+### Full suite (testing)
 
 ```
 python tests/run_all_tests.py --asan --linux
@@ -45,33 +45,95 @@ python tests/run_all_tests.py --asan --linux
 | `--unplug` | the hardware checks also test a lost USB connection: unplug the cable and plug it in again when asked (3 minutes each) |
 | `--hardware-only` | run only the hardware checks named and keep every other result of the last run |
 | `--no-windows` | keep the Windows results of the last run |
-| `--report-only` | write the report from the results of the last run |
 
 `--linux` needs Docker Desktop running.  The first run builds the `theiamcr-c-tests` image from [linux/Dockerfile](linux/Dockerfile) (Ubuntu 24.04, GCC, clang); later runs reuse it.  The repository is mounted read only; the results are written to `build-linux/`.
 
-The script writes `tests/CRA-TR-003_TheiaMCR_C_<version>_UnitTests_<date>.md` and returns 0 if everything passed.  Copy the report to the CRA evidence folder `003_TheiaMCR_C`.  The report is not committed (`.gitignore`).
+The script prints a summary and returns 0 if everything passed.  It writes no report: the JUnit results and logs stay in the build folders (`build-tests/`, `build-asan/`, `build-linux/`, `build-ssh/`).  The CRA test report is made after the release with `generate_CRA_evidence.py` (next section).
 
-Full evidence run (Windows, Docker, the Linux machine and both boards):
+Everything, with the Linux machine and both boards:
 
 ```
 python tests/run_all_tests.py --asan --linux --hardware COM10 --ssh theia@mint-linux-machine --ssh-hardware /dev/ttyUSB0
 ```
 
-With one board, moved between the computers: run the full command with the board on one computer, then move the board and add the other hardware check.  The report has both.
+With one board, moved between the computers: run the full command with the board on one computer, then move the board and add the other hardware check.
 
 ```
 python tests/run_all_tests.py --asan --linux --ssh theia@mint-linux-machine --hardware COM10
 python tests/run_all_tests.py --hardware-only --ssh theia@mint-linux-machine --ssh-hardware /dev/ttyUSB0
 ```
 
-## Hardware check
+### CRA evidence after a release: generate_CRA_evidence.py
 
-[cpp/hardware_check.cpp](cpp/hardware_check.cpp) (`TheiaMCR_hardware_check`, built with the tests) runs the library with a real MCR board and prints PASS / FAIL for each step: board identification, a refused second connection to the same port, firmware / serial number / motor setup reads, homing, moves (each must get the `74 00 0D` reply), IRC switching, rejected inputs and repeated queries.  It moves the lens but writes nothing to the board EEPROM.
+Run it once per release, after the release is published (`scripts/sign_release.ps1`) and the CRA Security Evidence Report workflow has finished (release Step C in [../upload_instructions.md](../upload_instructions.md#step-c--make-the-cra-evidence)):
+
+```
+python tests/generate_CRA_evidence.py --asan --linux --hardware COM10 --ssh theia@mint-linux-machine --ssh-hardware /dev/ttyUSB0 --out "<evidence folder>"
+```
+
+1. **Checks first,** and stops with a message (before the tests run) if one fails:
+   - the GitHub token works (see [Repository controls check and the GitHub token](#repository-controls-check-and-the-github-token));
+   - the GitHub release for this version exists (`MCR_REVISION` in `include/TheiaMCR.h`, e.g. `v.3.5.3` → release tag `v3.5.3`, the tag that started `release.yml`).  A draft release does not count: publish it first;
+   - this copy is exactly the released code: at the release tag's commit, with no uncommitted changes.  Check it out first with `git fetch --tags` and `git checkout v3.5.3`, and go back with `git checkout main`.
+2. **Runs the tests** with the same options as `run_all_tests.py` (table above) and writes the test report `CRA-TR-003_TheiaMCR_C_<version>_UnitTests_<date>.md`.
+3. **Collects the repository controls** folder `CRA-GHS-003_TheiaMCR_C_<tag>_RepoControls_<date>` (`.github/scripts/collect_repo_controls.py`, the same script as in the TheiaMCR repository).
+4. **Attaches the test report to the GitHub release** (replacing a file with the same name), only if all tests passed.  The release is public.
+
+Both go into the `--out` folder (default: `tests/`, where `.gitignore` keeps them out of the repository).  Give the CRA technical file evidence folder `003_TheiaMCR_C` as `--out` so they are archived directly.  The script ends with a summary; it returns 0 only if all tests passed, the repository controls have no FAIL and the report was attached.
+
+With one board, moved between the computers: run the full command with the board on one computer, then move the board and run `generate_CRA_evidence.py --hardware-only --ssh theia@mint-linux-machine --ssh-hardware /dev/ttyUSB0 --out "<evidence folder>"`.  The report then has both hardware checks and both commands; it is attached again (the earlier one is replaced).  `--report-only` writes the report (and the rest of the evidence) from the results of the last run.  `--hardware-only`, `--report-only` and `--no-windows` run the same checks first, and they only use results of an earlier `generate_CRA_evidence.py` run of the same release commit: results of a `run_all_tests.py` run are never used as evidence.
+
+### Test of the security report workflow script (cra-evidence-report.html)
+
+Not the unit test report: `cra-evidence-report.html` is the security report (CodeQL, Dependabot and secret-scanning alerts, SBOM) that the `cra-security-report` GitHub workflow makes with `.github/scripts/generate_cra_report.py` when a release is published.  It tests the release tooling, not the library, so it is not part of the unit tests.  The script has no test of its own in this repository; its test is in the TheiaMCR repository (`.github/tests/test_cra_report_script.py`).  The unit test report (CRA-TR-003) is made by `generate_CRA_evidence.py` (above).
+
+### Repository controls check and the GitHub token
+
+`.github/scripts/collect_repo_controls.py` reads the repository settings from GitHub (branch rules, release runs, 2FA, collaborators, workflow token permissions, secret names, pinned actions) and saves them as evidence.  Run it once per release, after the release workflows have finished; `generate_CRA_evidence.py` runs it for you.  To run it on its own, or for all three repositories at once:
+
+```
+python .github/scripts/collect_repo_controls.py --repo cliquot22/TheiaMCR --repo cliquot22/TheiaMCR_C --repo cliquot22/lensIQ --out "<evidence folder>"
+```
+
+It creates one `CRA-GHS-00x_<repository>_<release>_RepoControls_<date>` folder per repository with a `SUMMARY.md`, e.g. `CRA-GHS-003_TheiaMCR_C_v3.5.3_RepoControls_2026-12-18`.  The release is the `--tag` given, or the latest release.  Keep these folders in the CRA technical file, not in the repository (`.gitignore` excludes them).  The script is copied unchanged from the TheiaMCR repository (its messages refer to TheiaMCR's `tests/README_ALL_TESTS.md`; for TheiaMCR_C the same instructions are here).
+
+**When the token is needed.**  Only for this script and `generate_CRA_evidence.py`, which uses it.  Being logged in to the GitHub website does not help: a script in a terminal connects to GitHub's API separately from the browser and needs its own credential.  An invalid or expired token stops `generate_CRA_evidence.py` before the tests with a message (GitHub answers 401 to every request with a bad token, even for a public repository).  Without a token `collect_repo_controls.py` still runs the public checks, but 2FA, collaborators, workflow token permissions, secrets and the actions policy are marked NOT RUN.  The token is **not** needed to run the unit tests, push with git (git has its own saved login), push a release tag or run `scripts/sign_release.ps1` (it uses the GitHub CLI login); the GitHub workflows get their own token automatically.
+
+**Creating the token** (a classic personal access token, valid for 30 days):
+1. On GitHub: profile picture → *Settings* → *Developer settings* → *Personal access tokens* → *Tokens (classic)* → *Generate new token* → *Generate new token (classic)*.
+2. *Note*: e.g. `CRA repo controls`.  *Expiration*: *30 days*.
+3. Scopes:
+   - `repo`: read the repository settings, rules, collaborators and secret names, and attach the test report to the release.
+   - `workflow`: lets the token change workflow files.  The scripts do not need it; only tick it if you also use the token to push workflow changes.
+   - `read:org` (under `admin:org`): needed if you store the token in the GitHub CLI (`gh auth login`).
+   - `read:user` (under `user`): read the account's 2FA status.
+4. *Generate token*, and copy the token straight away: GitHub shows it only once.
+
+The token is a password: never put it in a script, a file in the repository, or a chat.  If it is exposed, delete it on the same GitHub page.  After 30 days it stops working; create a new one for the next release.
+
+**Using the token.**  Either paste it each time you run the script, in the same PowerShell window:
+
+```powershell
+$s = Read-Host "GitHub token" -AsSecureString
+$env:GH_TOKEN = [Net.NetworkCredential]::new('', $s).Password
+python tests/generate_CRA_evidence.py --asan --linux --out "<evidence folder>"
+Remove-Item Env:GH_TOKEN
+```
+
+(`Read-Host -AsSecureString` hides the token and keeps it out of the PowerShell history; the variable only exists in that window.)  Or store it once in the GitHub CLI (https://cli.github.com): run `gh auth login`, choose *GitHub.com* → *Paste an authentication token*, and paste it.  The CLI keeps it in Windows Credential Manager and the scripts find it automatically until it expires.  If you logged in to the GitHub CLI through the browser instead, add the scope the 2FA check needs once with `gh auth refresh -h github.com -s read:user`.  A token in `GH_TOKEN` is always used before the CLI login.
+
+**Reading the result.**  `SUMMARY.md` ends with the overall result and a "Still needed" list.  TheiaMCR_C does not publish to PyPI, so the PyPI 2FA check is N/A here.
+
+## Hardware checks (real board)
+
+The unit tests never use a real board.  [cpp/hardware_check.cpp](cpp/hardware_check.cpp) (`TheiaMCR_hardware_check`, built with the tests) runs the library with a real MCR board and prints PASS / FAIL for each step: board identification, a refused second connection to the same port, firmware / serial number / motor setup reads, homing, moves (each must get the `74 00 0D` reply), IRC switching, rejected inputs and repeated queries.  It moves the lens but writes nothing to the board EEPROM.
 
 ```
 build-tests/Release/TheiaMCR_hardware_check.exe COM10 TL1250
 ./TheiaMCR_hardware_check /dev/ttyUSB0 TL1250 --unplug      (--unplug: also unplug and reconnect the USB cable when asked)
 ```
+
+`run_all_tests.py` / `generate_CRA_evidence.py` build and run it with `--hardware` / `--ssh-hardware`; `ctest` never runs it (it is not registered as a test).  [test_compare_mcr.py](test_compare_mcr.py) is not part of the unit tests either (neither script nor `ctest` runs it); its hardware classes (`TestCppHardware`, `TestHardwareComparison`) use the port in `HARDWARE_PORT` (default `COM4`), so set `MCR_HARDWARE_PORT=none` when running that file without a board.  Name any new stand-alone hardware test script `HW_test_*.py` (or `HW_test_*.cpp`), so pytest and unittest discovery (`test_*.py`, `*_test.py`) never pick it up and try to open a port during a unit test run.
 
 ## Test categories
 
