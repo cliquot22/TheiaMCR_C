@@ -41,16 +41,16 @@ cmake --build build --config Release
 
 Output: `build/Release/TheiaMCR_C.dll` and `build/Release/TheiaMCR_C.lib` (Windows) or `build/libTheiaMCR_C.so` (Linux).
 
-### CRA test report
+### Full test run
 
-`tests/run_all_tests.py` builds and runs every test configuration and writes `tests/CRA-TR-003_TheiaMCR_C_<VERSION>_UnitTests_<date>.md`.  No hardware is needed; a board adds the optional hardware checks.  Run it after the change is merged, so the report names the commit, and copy the report to the CRA evidence folder (003_TheiaMCR_C).
+`tests/run_all_tests.py` builds and runs every test configuration and prints a summary; it writes no report (testing only).  No hardware is needed; a board adds the optional hardware checks.  Run it before the change is merged and before a release.
 
 ```powershell
 python tests/run_all_tests.py --asan --linux --ssh <user>@<linux-host> --hardware COM4
 python tests/run_all_tests.py --hardware-only --ssh <user>@<linux-host> --ssh-hardware /dev/ttyUSB0
 ```
 
-`--linux` needs Docker Desktop running; `--ssh` needs SSH key login to a Linux machine with cmake and g++.  The second command adds the Linux hardware check after the board is moved to the Linux machine.  See `tests/README.md` for all options.
+`--linux` needs Docker Desktop running; `--ssh` needs SSH key login to a Linux machine with cmake and g++.  The second command adds the Linux hardware check after the board is moved to the Linux machine.  See `tests/README.md` for all options.  The CRA test report (CRA-TR-003) is made after the release, from the released code, with `tests/generate_CRA_evidence.py` ([Step C](#step-c--make-the-cra-evidence)).
 
 ### Optional checks
 
@@ -137,6 +137,27 @@ If a check fails, fix it on the branch and push again.
 
 > If you answer "no" at the publish prompt, the signed draft stays ready. Publish it later with
 > `gh release edit v<VERSION> --repo cliquot22/TheiaMCR_C --draft=false`.
+
+### Step C — Make the CRA evidence
+
+When the release is published and the **CRA Security Evidence Report** workflow has finished (GitHub **Actions** tab), make the CRA evidence from the released code (see "CRA evidence after a release" in `tests/README.md`; it needs a GitHub token):
+
+```powershell
+git fetch --tags
+git checkout v<VERSION>
+python tests/generate_CRA_evidence.py --asan --linux --ssh <user>@<linux-host> --hardware COM4 --out "<evidence folder>"
+git checkout main
+```
+
+The script first checks the GitHub token, that release `v<VERSION>` exists (published, not a draft), and that this copy is exactly the tagged commit with no uncommitted changes; it stops with a message if not.  It then runs the tests, writes `CRA-TR-003_TheiaMCR_C_v<VERSION>_UnitTests_<date>.md`, collects the repository controls folder `CRA-GHS-003_TheiaMCR_C_v<VERSION>_RepoControls_<date>`, and attaches the test report to the release if all tests passed.  With one board, move it and run the same script with `--hardware-only --ssh <user>@<linux-host> --ssh-hardware /dev/ttyUSB0 --out "<evidence folder>"` (before `git checkout main`).  The test report is not attached when the release is created: only this step attaches it.
+
+### Step D — Update the CRA risk assessment
+
+Fill in the test results, version, date and evidence references (the test report and the repository controls folder from Step C; `cra-evidence-report.html` and the SBOM on the release) for the SW-xx security requirements, and update the risk register and findings summary if a result changes a risk.
+
+### Step E — Archive the evidence
+
+Copy `cra-evidence-report.html` and the SBOM file from the release into the CRA technical file evidence folder `003_TheiaMCR_C` (the test report and the repository controls folder are already there if Step C used it as `--out`).
 
 ---
 

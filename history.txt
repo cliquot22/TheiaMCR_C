@@ -1,5 +1,11 @@
 # TheiaMCR_C Revision History
 
+v.3.5.3 (not released) CRA evidence made after the release
+                tests/run_all_tests.py is testing only (same build, sanitizer, Linux/SSH, fuzzing and hardware options; no report, --out and --report-only removed)
+                new tests/generate_CRA_evidence.py (after a release): checks the GitHub token, the release and that the copy is the tagged commit,
+                    runs the tests, writes CRA-TR-003, collects the CRA-GHS-003 repository controls and attaches the test report to the release
+                .github/scripts/collect_repo_controls.py copied from TheiaMCR; tests/README.md and upload_instructions.md release steps updated
+
 v.3.5.2 261210 Input validation, device identification, and security fixes (based on Python TheiaMCR v.3.5.2/3.5.3)
                 bug: setRespectLimits() read past the end of the board reply when the reply was 11 bytes
                 bug: any board reply was accepted as an MCR board; the FW reply is now checked (7 bytes, 0x76...0x0D, FW 5.x or later)

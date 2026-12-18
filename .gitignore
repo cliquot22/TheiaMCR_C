@@ -5,8 +5,9 @@ build-asan/
 build-linux/
 build-fuzz/
 build-ssh/
-# CRA test reports (copied to the CRA evidence folder)
+# CRA evidence (generate_CRA_evidence.py; kept in the CRA technical file, not in the repository)
 tests/CRA-TR-*.md
+CRA-GHS-*/
 out/
 
 # Compiled library output

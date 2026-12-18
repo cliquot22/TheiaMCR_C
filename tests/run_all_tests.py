@@ -1,24 +1,23 @@
 """
-Run the TheiaMCR_C unit tests and write the CRA test report (CRA-TR-003).
+Run the TheiaMCR_C unit tests (testing only: no report is written).
 
 The tests use a mock MCR board, so no hardware is needed.  Each build configuration runs the full test
-program (TheiaMCR_tests) and writes a JUnit XML file; the report combines all of them.
+program (TheiaMCR_tests); the results (JUnit XML and logs) stay in the build folders (build-tests, build-asan,
+build-linux, build-ssh) and the script prints a summary.  The CRA test report (CRA-TR-003) is written after a
+release by tests/generate_CRA_evidence.py, which takes the same test options.
 
 Usage (from the repository folder):
     python tests/run_all_tests.py                    Windows Debug + Release
     python tests/run_all_tests.py --asan             + Windows AddressSanitizer build
     python tests/run_all_tests.py --asan --linux     + Linux GCC, GCC ASan/UBSan and libFuzzer (Docker)
-    python tests/run_all_tests.py --report-only      report from the results of the last run
     python tests/run_all_tests.py --asan --linux --hardware COM10 --ssh theia@mint-linux-machine --ssh-hardware /dev/ttyUSB0
                                                      everything, with real MCR boards on Windows and Linux
     python tests/run_all_tests.py --hardware-only --ssh theia@mint-linux-machine --ssh-hardware /dev/ttyUSB0
                                                      only the Linux hardware check (ex. after moving the board),
                                                      added to the results of the last run
 
-Moving one board between the computers: run the full command with the board on one computer (ex. --hardware COM10),
-then move the board and run --hardware-only for the other computer.  The report then has both hardware checks.
-
 Options:
+    --asan                also run the Windows AddressSanitizer build
     --linux               run the Linux builds in Docker (needs Docker Desktop running)
     --ssh USER@HOST       run the Linux builds on a Linux machine over SSH (needs cmake and g++ there; key login)
     --hardware PORT       run the hardware check with a real MCR board on this computer (ex. COM10)
@@ -28,13 +27,12 @@ Options:
     --hardware-only       run only the hardware checks named; keep every other result of the last run
     --fuzz-seconds N      libFuzzer run time for --linux (default 300, 0 = no fuzzing)
     --no-windows          keep the Windows results of the last run (e.g. to repeat only --linux)
-    --out FOLDER          report folder (default: tests/)
 
-The report is written as CRA-TR-003_TheiaMCR_C_<version>_UnitTests_<date>.md.  Copy it to the CRA evidence
-folder (003_TheiaMCR_C).  The script returns 0 if every test passed, 1 otherwise.
+The script returns 0 if every test passed, 1 otherwise.
 """
 import argparse
 import datetime
+import json
 import os
 import re
 import subprocess
@@ -43,51 +41,10 @@ import xml.etree.ElementTree as ET
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PRODUCT = 'TheiaMCR_C'
-REVISION_CODE = 'TR-003'
 LINUX_IMAGE = 'theiamcr-c-tests'
-
-# Test categories (TEST(category, name) in tests/cpp) and the CRA-RA-002 security requirements they cover
-CATEGORIES = {
-    'input_validation':      ('SW-01', 'API input validation / boundary testing',
-                              'min, max, out-of-range, negative and INT_MIN/INT_MAX values for every public function; '
-                              'nothing is written to the port for an invalid value'),
-    'c_api':                 ('SW-01, SW-02', 'C interface input validation and error handling',
-                              'NULL handles and buffers, buffer sizes, string truncation, no exception crosses the C interface'),
-    'fuzz_sendCmd':          ('SW-02, SW-03', 'Command path robustness and reply parser fuzzing',
-                              'malformed and random 0-500 byte commands through sendCmd; malformed, truncated, oversized, '
-                              'delayed, endless and random board replies'),
-    'fuzz_target':           ('SW-03', 'Board reply fuzz target (also run by libFuzzer)',
-                              'random conversations with the board: API calls and every reply byte from the fuzz input'),
-    'error_handling':        ('SW-02, SW-03', 'Error propagation',
-                              'error replies, no reply and serial port failures for every board command; '
-                              'position unchanged and the move not repeated after a failed move'),
-    'no_unintended_motion':  ('SW-11', 'Unintended actuation / safe state',
-                              'no motion command on creation, init without homing, close or any error path'),
-    'device_identification': ('SW-16', 'Device identification before command',
-                              'only the firmware request is sent until a valid MCR firmware reply (FW 5 or later) is received'),
-    'logging':               ('SW-13', 'Logging and error output',
-                              'own logger only, events logged at the right level, no user folder above DEBUG, '
-                              'command bytes only at TRACE, log file set-up in a fresh process'),
-    'robustness':            ('SW-10', 'Resource exhaustion / robustness',
-                              'rapid repeated calls, memory growth, bounded time-outs, unplug / reconnect, '
-                              'separate instances on separate threads'),
-    'serial_port':           ('SW-10, SW-16', 'Serial port (SimpleSerial)',
-                              'missing port, non-serial device, exclusive port use and a pseudo-terminal board on Linux'),
-}
-
-# Python TheiaMCR tests that have no C++ equivalent, and why
-NOT_APPLICABLE = [
-    ('test_input_validation: wrong-type arguments (str, None, float, NaN, list, dict)',
-     'The C++ and C functions take int / bool / const char* arguments: other types are rejected by the compiler.'),
-    ('test_input_validation: moveAbs_rounds_float_step, moveRel_rejects_invalid_correctForBL',
-     'Same reason: the step count is an int and correctForBL a bool.'),
-    ('test_input_validation: setCommunicationPath',
-     'The C++ library has no setCommunicationPath function (USB only).'),
-    ('test_logging: import_adds_no_handlers, no_root_handler_added',
-     'C++ equivalent: own_logger_with_console_sink_only and default_logger_not_changed (spdlog default logger).'),
-    ('test_fuzz_sendCmd: serial_port_string_instead_of_object, attribute_error',
-     'Python-only object type errors; the C++ port is a typed ISerialPort object.'),
-]
+# the command(s) that made the current results, and the commit they were made from for the CRA evidence
+# (generate_CRA_evidence.py --report-only / --hardware-only only use results of an evidence run of the same commit)
+RUN_RECORD = os.path.join(ROOT, 'build-tests', 'last-run.json')
 
 
 def run(cmd, cwd=ROOT, **kw):
@@ -344,174 +301,9 @@ def read_fuzz_log():
     return info
 
 
-def write_report(runs, fuzz, out_dir, command, hardware=()):
-    version = runs[0]['version'] if runs else library_version()
-    today = datetime.date.today().isoformat()
-    report_name = f'CRA-{REVISION_CODE}_{PRODUCT}_{version_for_filename(version)}_UnitTests_{today}.md'
-    path = os.path.join(out_dir, report_name)
-
-    all_keys = sorted({k for r in runs for k in r['tests']})
-    total = sum(len(r['tests']) for r in runs)
-    failed = sum(1 for r in runs for s in r['tests'].values() if s[0] == 'failed')
-    skipped = sum(1 for r in runs for s in r['tests'].values() if s[0] == 'skipped')
-    passed = total - failed - skipped
-    fuzz_failed = bool(fuzz and (fuzz['crash'] or (fuzz['exit'] not in (0, None))))
-    hw_results = []
-    for name, platform, text, mtime in hardware:
-        m = re.search(r'(\d+) passed, (\d+) failed', text)
-        hw_results.append((name, platform, text, mtime, int(m.group(1)) if m else 0, int(m.group(2)) if m else 1))
-    hw_failed = any(r[5] for r in hw_results)
-    ok = failed == 0 and not fuzz_failed and not hw_failed and runs
-    icon = {'passed': '✅', 'failed': '❌', 'skipped': '⏭️', None: '—'}
-
-    L = []
-    L.append(f'# {PRODUCT} Test Report\n')
-    problems = ([f'{failed} test results failed'] if failed else []) + \
-               (['fuzzing found a problem'] if fuzz_failed else []) + \
-               ([f'hardware check failed ({", ".join(r[1] for r in hw_results if r[5])})'] if hw_failed else [])
-    L.append('## ✅ ALL TESTS PASSED\n' if ok else '## ⚠️ ' + '; '.join(problems or ['no test results']) + '\n')
-    L.append('## 📊 Executive Summary\n')
-    L.append(f'- **Report Name**: `{report_name}`')
-    L.append(f'- **Date**: {datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}')
-    L.append(f'- **Product**: {PRODUCT} (C++ / C library for the Theia MCR motor control board)')
-    L.append(f'- **Revision**: {REVISION_CODE}')
-    L.append(f'- **MCR C++ Version**: {version}')
-    L.append(f'- **Source**: git commit {git_state()}')
-    L.append(f'- **Test Runs**: {len(runs)} build configurations ({", ".join(sorted({r["platform"] for r in runs}))})')
-    partial = [k for k in all_keys if any(k not in r['tests'] for r in runs)]
-    L.append(f'- **Test Cases**: {len(all_keys)} in {len({k[0] for k in all_keys})} categories'
-             + (f' ({len(partial)} run on one platform only: '
-                + ', '.join(f'`{k[0]}.{k[1]}`' for k in partial) + ')' if partial else ''))
-    L.append(f'- **Total Test Results**: {total}')
-    L.append(f'- **Passed**: {passed} ✅')
-    L.append(f'- **Failed**: {failed} ❌')
-    L.append(f'- **Skipped**: {skipped} ⏭️ (see Skipped Tests)')
-    rate = 100.0 * passed / (total - skipped) if total - skipped else 0
-    L.append(f'- **Pass Rate**: {rate:.1f}% (of the tests that ran)')
-    L.append(f'- **Runtime**: {sum(r["time"] for r in runs):.1f} seconds (all runs)')
-    if fuzz:
-        L.append(f'- **Fuzzing**: libFuzzer, {fuzz.get("seconds", "?")} s, '
-                 f'{fuzz["executions"] if fuzz["executions"] is not None else "?"} inputs, '
-                 + ('no crash or sanitizer report ✅' if not fuzz_failed else 'problem found ❌'))
-    L.append('- **Unit tests**: no hardware needed: every test uses a byte-level mock MCR board '
-             '(tests/cpp/MockMCRBoard.h); the Linux serial port tests use a pseudo terminal')
-    for name, platform, text, mtime, hp, hf in hw_results:
-        L.append(f'- **Hardware check ({platform})**: {hp} passed, {hf} failed ' + ('✅' if hf == 0 else '❌'))
-    L.append('')
-
-    L.append('## 🧰 Test Runs\n')
-    L.append('| Run | Platform | Compiler, build | Tests | Passed | Failed | Skipped | Time (s) | Run at |')
-    L.append('|-----|----------|-----------------|-------|--------|--------|---------|----------|--------|')
-    for r in runs:
-        st = [s[0] for s in r['tests'].values()]
-        L.append(f'| {r["name"]} | {r["platform"]} | {r["build"]} | {len(st)} | {st.count("passed")} | '
-                 f'{st.count("failed")} | {st.count("skipped")} | {r["time"]:.1f} | {r["mtime"]:%Y-%m-%d %H:%M} |')
-    L.append('')
-    L.append('Build hardening flags (all runs): MSVC `/GS /sdl /guard:cf`, `/DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA '
-             '/CETCOMPAT`; GCC/Clang `-fstack-protector-strong -fstack-clash-protection -fcf-protection=full`, '
-             '`-D_FORTIFY_SOURCE=3` (Release), `-z relro -z now -z noexecstack`.  Sanitizer runs: AddressSanitizer '
-             '(+ UndefinedBehaviorSanitizer and LeakSanitizer on Linux).  MSVC Debug runs use the checked STL '
-             'iterators.\n')
-
-    L.append('## 🛡️ CRA Requirement Coverage\n')
-    L.append('| Requirement | Category | What is tested | Tests | Result |')
-    L.append('|-------------|----------|----------------|-------|--------|')
-    for cat, (req, title, what) in CATEGORIES.items():
-        keys = [k for k in all_keys if k[0] == cat]
-        if not keys:
-            continue
-        states = [r['tests'].get(k, (None,))[0] for r in runs for k in keys]
-        res = '❌' if 'failed' in states else '✅'
-        L.append(f'| {req} | {title} (`{cat}`) | {what} | {len(keys)} | {res} |')
-    if fuzz:
-        L.append(f'| SW-03 | libFuzzer board reply fuzzing | coverage-guided fuzzing of the reply parsing with '
-                 f'AddressSanitizer + UBSan | 1 run | {"❌" if fuzz_failed else "✅"} |')
-    extra = sorted({k[0] for k in all_keys} - set(CATEGORIES))
-    for cat in extra:
-        L.append(f'| — | `{cat}` | | {len([k for k in all_keys if k[0] == cat])} | |')
-    L.append('')
-
-    if fuzz:
-        L.append('## 🔀 Fuzzing (libFuzzer)\n')
-        L.append('- **Target**: `tests/fuzz/fuzz_mcr_replies.cpp` → `tests/cpp/FuzzTarget.h` (the fuzz input chooses '
-                 'the API calls and supplies every board reply byte)')
-        L.append('- **Build**: clang, `-fsanitize=fuzzer,address,undefined`, Linux (Docker)')
-        L.append(f'- **Run time**: {fuzz.get("seconds", "?")} s')
-        L.append(f'- **Inputs executed**: {fuzz["executions"] if fuzz["executions"] is not None else "?"}')
-        if fuzz['coverage']:
-            L.append(f'- **Coverage**: {fuzz["coverage"][0]} edges, {fuzz["coverage"][1]} features')
-        if fuzz['rss']:
-            L.append(f'- **Peak memory**: {fuzz["rss"]} MB')
-        L.append(f'- **Result**: ' + ('no crash, hang, memory error or undefined behaviour found ✅' if not fuzz_failed
-                                      else 'problem found ❌ (see build-linux/fuzz.log and build-linux/fuzz-artifacts)'))
-        L.append('')
-
-    if hw_results:
-        L.append('## 🔌 Hardware Checks (real MCR board)\n')
-        L.append('`tests/cpp/hardware_check.cpp` runs the library with a real MCR board: board identification, a refused '
-                 'second connection to the same port, firmware / serial number / motor setup reads, homing, moves with '
-                 'the 74 00 0D reply check, IRC switching, rejected inputs and repeated queries.  Nothing is written to '
-                 'the board EEPROM.\n')
-        for name, platform, text, mtime, hp, hf in hw_results:
-            L.append(f'### {platform} ({mtime:%Y-%m-%d %H:%M})\n')
-            lines = [ln for ln in text.splitlines() if ' TheiaMCR: ' not in ln]
-            L.append('```\n' + '\n'.join(lines).strip() + '\n```\n')
-
-    failures = [(r['name'], k, r['tests'][k][1]) for r in runs for k in all_keys
-                if r['tests'].get(k, ('',))[0] == 'failed']
-    if failures:
-        L.append('## ❌ Failed Tests\n')
-        for run_name, k, msg in failures:
-            L.append(f'### `{k[0]}.{k[1]}` ({run_name})\n')
-            L.append('```\n' + msg.strip() + '\n```\n')
-    else:
-        L.append('## ✅ No Bugs Detected\n')
-        L.append('All tests passed in every build configuration.\n')
-
-    skips = [(r['name'], k, r['tests'][k][1]) for r in runs for k in all_keys
-             if r['tests'].get(k, ('',))[0] == 'skipped']
-    if skips:
-        L.append('## ⏭️ Skipped Tests\n')
-        L.append('| Run | Test | Reason |')
-        L.append('|-----|------|--------|')
-        for run_name, k, msg in skips:
-            L.append(f'| {run_name} | `{k[0]}.{k[1]}` | {msg} |')
-        L.append('')
-
-    L.append('## 🧪 Tests Executed\n')
-    L.append('Result of each test in each run: ' + ', '.join(f'**{i + 1}** = {r["name"]}' for i, r in enumerate(runs))
-             + '.\n')
-    for cat in list(CATEGORIES) + extra:
-        keys = [k for k in all_keys if k[0] == cat]
-        if not keys:
-            continue
-        req = CATEGORIES.get(cat, ('',))[0]
-        L.append(f'### {cat}' + (f' ({req})' if req else '') + '\n')
-        L.append('| Test | ' + ' | '.join(str(i + 1) for i in range(len(runs))) + ' |')
-        L.append('|------|' + '|'.join('---' for _ in runs) + '|')
-        for k in keys:
-            L.append(f'| `{k[1]}` | ' + ' | '.join(icon[r['tests'].get(k, (None,))[0]] for r in runs) + ' |')
-        L.append('')
-
-    L.append('## ℹ️ Python TheiaMCR Tests Without a C++ Equivalent\n')
-    L.append('| Python test | Reason |')
-    L.append('|-------------|--------|')
-    for test, reason in NOT_APPLICABLE:
-        L.append(f'| {test} | {reason} |')
-    L.append('')
-
-    L.append('---\n')
-    L.append(f'**Report Generated**: {datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}\n')
-    L.append(f'**MCR C++ Version**: {version}\n')
-    L.append(f'**Test Command**: `{command}`')
-
-    with open(path, 'w', encoding='utf-8', newline='\n') as f:
-        f.write('\n'.join(L) + '\n')
-    return path, ok
-
-
-def main():
-    parser = argparse.ArgumentParser(description='Run the TheiaMCR_C unit tests and write the CRA test report.')
+# ---------------------------------------------------------------------------------------------- options and runs
+def add_test_options(parser):
+    """The test options (shared with generate_CRA_evidence.py)."""
     parser.add_argument('--asan', action='store_true', help='also run the Windows AddressSanitizer build')
     parser.add_argument('--linux', action='store_true', help='also run the Linux builds and libFuzzer in Docker')
     parser.add_argument('--fuzz-seconds', type=int, default=300, help='libFuzzer run time for --linux (s)')
@@ -524,75 +316,145 @@ def main():
                         help='run only the hardware checks named and keep every other result of the last run')
     parser.add_argument('--no-windows', action='store_true',
                         help='do not run the Windows builds again; use their results from the last run')
-    parser.add_argument('--report-only', action='store_true', help='only write the report from existing results')
-    parser.add_argument('--out', default=os.path.join(ROOT, 'tests'), help='report folder')
-    parser.add_argument('--command', help=argparse.SUPPRESS)   # test command shown in a --report-only report
-    args = parser.parse_args()
 
+
+def check_test_options(parser, args):
     if args.ssh_hardware:     # Git Bash turns /dev/ttyUSB0 into C:/Program Files/Git/dev/ttyUSB0: undo that
         m = re.match(r'^[A-Za-z]:[/\\].*?([/\\]dev[/\\].*)$', args.ssh_hardware)
         if m:
             args.ssh_hardware = m.group(1).replace('\\', '/')
     if args.ssh_hardware and not args.ssh:
         parser.error('--ssh-hardware needs --ssh USER@HOST')
-    last_command = os.path.join(ROOT, 'build-tests', 'last-command.txt')
-    if args.report_only:
-        junit_files = existing_results()
-    elif args.hardware_only:
-        if not (args.hardware or args.ssh_hardware):
-            parser.error('--hardware-only needs --hardware PORT and/or --ssh-hardware PORT')
+    if args.hardware_only and not (args.hardware or args.ssh_hardware):
+        parser.error('--hardware-only needs --hardware PORT and/or --ssh-hardware PORT')
+
+
+def command_line(script, args):
+    """The command as typed (with the Git Bash path change undone), for the report."""
+    argv = [args.ssh_hardware if re.match(r'^[A-Za-z]:[/\\].*[/\\]dev[/\\]', a) else a for a in sys.argv[1:]]
+    return ' '.join(['python', f'tests/{script}'] + argv)
+
+
+def read_run_record():
+    try:
+        with open(RUN_RECORD, encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def write_run_record(record):
+    os.makedirs(os.path.dirname(RUN_RECORD), exist_ok=True)
+    with open(RUN_RECORD, 'w', encoding='utf-8') as f:
+        json.dump(record, f, indent=2)
+
+
+def run_tests(args, command, evidence_commit=None):
+    """
+    Run the tests the options ask for.  Return the JUnit result files (with the kept results of the last run for
+    --hardware-only / --no-windows).  evidence_commit: the commit of a CRA evidence run (generate_CRA_evidence.py);
+    None for a test run, which marks the results as not usable for the evidence.
+    """
+    record = read_run_record()
+    if args.hardware_only:
         junit_files = existing_results()
         if args.ssh_hardware:
             run_ssh_hardware(args.ssh, args.ssh_hardware, args.lens, args.unplug)
         if args.hardware:
             run_local_hardware(args.hardware, args.lens, args.unplug)
-    else:
-        junit_files = []
-        if args.no_windows:
-            junit_files += [f for f in existing_results()
-                            if os.path.basename(os.path.dirname(f)) in ('build-tests', 'build-asan')]
-        elif sys.platform == 'win32':
-            for stale in ('build-asan', 'build-linux', 'build-ssh'):     # results of an earlier run are not mixed in
-                for f in existing_results():
-                    if os.path.basename(os.path.dirname(f)) == stale:
-                        os.remove(f)
-            junit_files += run_windows(os.path.join(ROOT, 'build-tests'), ['Debug', 'Release'], [], 'windows-msvc')
-            if args.asan:
-                junit_files += run_windows(os.path.join(ROOT, 'build-asan'), ['Debug'],
-                                           ['-DTHEIAMCR_SANITIZE=ON'], 'windows-msvc-asan')
-        if args.linux:
-            junit_files += run_linux(args.fuzz_seconds)
-        if args.ssh:
-            junit_files += run_ssh(args.ssh, args.ssh_hardware, args.lens, args.unplug)
-        else:
-            stale = os.path.join(ROOT, 'build-ssh', 'hardware-linux-ssh.log')
-            if os.path.exists(stale):
-                os.remove(stale)
-        if args.hardware:
-            run_local_hardware(args.hardware, args.lens, args.unplug)
-        else:
-            stale = os.path.join(ROOT, 'build-tests', 'hardware-windows.log')
-            if os.path.exists(stale):
-                os.remove(stale)
+        # the report shows every command since the full run
+        commands = record.get('commands', []) + [command]
+        same = evidence_commit and record.get('evidence_commit') == evidence_commit
+        write_run_record({'commands': commands, 'evidence_commit': evidence_commit if same else None})
+        return junit_files
 
+    junit_files = []
+    if args.no_windows:
+        junit_files += [f for f in existing_results()
+                        if os.path.basename(os.path.dirname(f)) in ('build-tests', 'build-asan')]
+    elif sys.platform == 'win32':
+        for stale in ('build-asan', 'build-linux', 'build-ssh'):     # results of an earlier run are not mixed in
+            for f in existing_results():
+                if os.path.basename(os.path.dirname(f)) == stale:
+                    os.remove(f)
+        junit_files += run_windows(os.path.join(ROOT, 'build-tests'), ['Debug', 'Release'], [], 'windows-msvc')
+        if args.asan:
+            junit_files += run_windows(os.path.join(ROOT, 'build-asan'), ['Debug'],
+                                       ['-DTHEIAMCR_SANITIZE=ON'], 'windows-msvc-asan')
+    if args.linux:
+        junit_files += run_linux(args.fuzz_seconds)
+    if args.ssh:
+        junit_files += run_ssh(args.ssh, args.ssh_hardware, args.lens, args.unplug)
+    else:
+        stale = os.path.join(ROOT, 'build-ssh', 'hardware-linux-ssh.log')
+        if os.path.exists(stale):
+            os.remove(stale)
+    if args.hardware:
+        run_local_hardware(args.hardware, args.lens, args.unplug)
+    else:
+        stale = os.path.join(ROOT, 'build-tests', 'hardware-windows.log')
+        if os.path.exists(stale):
+            os.remove(stale)
+    same = evidence_commit and record.get('evidence_commit') == evidence_commit
+    write_run_record({'commands': [command],
+                      'evidence_commit': evidence_commit if (not args.no_windows or same) else None})
+    return junit_files
+
+
+def read_results(junit_files, with_fuzz):
+    """(runs, fuzz log info or None, hardware logs) of the result files."""
     runs = [read_junit(f) for f in junit_files if os.path.exists(f)]
     if not runs:
         sys.exit('no test results found')
-    fuzz = read_fuzz_log() if (args.linux or args.report_only or args.hardware_only) else None
-    argv = [args.ssh_hardware if re.match(r'^[A-Za-z]:[/\\].*[/\\]dev[/\\]', a) else a for a in sys.argv[1:]]
-    command = args.command or 'python tests/run_all_tests.py ' + ' '.join(argv)
-    if args.hardware_only and os.path.exists(last_command):     # the report shows every command since the full run
-        command = open(last_command, encoding='utf-8').read().strip() + '` then `' + command
-        with open(last_command, 'w', encoding='utf-8') as f:
-            f.write(command)
-    elif not args.report_only:
-        os.makedirs(os.path.dirname(last_command), exist_ok=True)
-        with open(last_command, 'w', encoding='utf-8') as f:
-            f.write(command)
-    path, ok = write_report(runs, fuzz, args.out, command.strip(), read_hardware_logs())
-    print(f'\nReport: {path}')
-    print('ALL TESTS PASSED' if ok else 'SOME TESTS FAILED')
-    return 0 if ok else 1
+    return runs, (read_fuzz_log() if with_fuzz else None), read_hardware_logs()
+
+
+def test_status(runs, fuzz, hardware):
+    """Count the results.  Returns a dict; 'ok' is True only if every test, the fuzzing and the hardware checks passed."""
+    total = sum(len(r['tests']) for r in runs)
+    failed = sum(1 for r in runs for s in r['tests'].values() if s[0] == 'failed')
+    skipped = sum(1 for r in runs for s in r['tests'].values() if s[0] == 'skipped')
+    fuzz_failed = bool(fuzz and (fuzz['crash'] or (fuzz['exit'] not in (0, None))))
+    hw_results = []
+    for name, platform, text, mtime in hardware:
+        m = re.search(r'(\d+) passed, (\d+) failed', text)
+        hw_results.append((name, platform, text, mtime, int(m.group(1)) if m else 0, int(m.group(2)) if m else 1))
+    hw_failed = any(r[5] for r in hw_results)
+    problems = ([f'{failed} test results failed'] if failed else []) + \
+               (['fuzzing found a problem'] if fuzz_failed else []) + \
+               ([f'hardware check failed ({", ".join(r[1] for r in hw_results if r[5])})'] if hw_failed else [])
+    return {'total': total, 'failed': failed, 'skipped': skipped, 'passed': total - failed - skipped,
+            'fuzz_failed': fuzz_failed, 'hw_results': hw_results, 'hw_failed': hw_failed,
+            'ok': bool(runs) and not problems, 'problems': problems or ([] if runs else ['no test results'])}
+
+
+def print_summary(runs, fuzz, status):
+    print('\n' + '=' * 70 + '\nTEST SUMMARY\n' + '=' * 70)
+    for r in runs:
+        st = [s[0] for s in r['tests'].values()]
+        print(f'{r["name"]:32} {r["platform"]:8} {len(st):4} tests  {st.count("passed"):4} passed  '
+              f'{st.count("failed"):3} failed  {st.count("skipped"):3} skipped')
+    if fuzz:
+        print(f'libFuzzer: {fuzz.get("seconds", "?")} s, {fuzz["executions"]} inputs, '
+              + ('problem found' if status['fuzz_failed'] else 'no crash or sanitizer report'))
+    for name, platform, text, mtime, hp, hf in status['hw_results']:
+        print(f'hardware check ({platform}): {hp} passed, {hf} failed')
+    print(f'Total: {status["total"]} results, {status["passed"]} passed, {status["failed"]} failed, '
+          f'{status["skipped"]} skipped')
+    print('ALL TESTS PASSED' if status['ok'] else 'SOME TESTS FAILED: ' + '; '.join(status['problems']))
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Run the TheiaMCR_C unit tests (no report is written; the CRA test '
+                                                 'report is made after a release by generate_CRA_evidence.py).')
+    add_test_options(parser)
+    args = parser.parse_args()
+    check_test_options(parser, args)
+    junit_files = run_tests(args, command_line('run_all_tests.py', args))
+    runs, fuzz, hardware = read_results(junit_files, args.linux or args.hardware_only)
+    status = test_status(runs, fuzz, hardware)
+    print_summary(runs, fuzz, status)
+    return 0 if status['ok'] else 1
 
 
 if __name__ == '__main__':
